@@ -20,6 +20,7 @@ class Node {
     String name, {
     int maxTtl = 7,
     int Function()? epochClock,
+    DateTime Function()? clock,
     ForwardQueue? forwardQueue,
   }) async {
     final identity = await Identity.generate(displayName: name);
@@ -29,6 +30,7 @@ class Node {
       contacts: InMemoryContactStore(),
       maxTtl: maxTtl,
       epochClock: epochClock,
+      clock: clock,
       forwardQueue: forwardQueue,
     );
     await router.start();

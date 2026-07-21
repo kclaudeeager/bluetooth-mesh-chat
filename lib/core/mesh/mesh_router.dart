@@ -138,10 +138,14 @@ class MeshRouter {
   }
 
   Future<void> _onFrame(InboundFrame f) async {
-    final bucket = _buckets.putIfAbsent(
-        f.from, () => TokenBucket(clock: _clock));
-    if (!bucket.allow()) return;
-
+    // Reassemble BEFORE rate-limiting: a large payload (e.g. a file chunk)
+    // fragments into many link frames, and continuation fragments of a
+    // single in-progress packet must not each cost a token — only a
+    // completed, reassembled packet is charged (one token per logical
+    // packet, whatever it fragmented into). This is what makes fragmented
+    // transfers survive the burst limit; DoS protection against a flood of
+    // fragments that never complete is instead bounded by the Reassembler's
+    // own concurrent-partials / buffered-bytes caps (see fragmenter.dart).
     Uint8List? full;
     try {
       full = _reassembler.accept(f.from, f.bytes);
@@ -149,6 +153,10 @@ class MeshRouter {
       return;
     }
     if (full == null) return;
+
+    final bucket = _buckets.putIfAbsent(
+        f.from, () => TokenBucket(clock: _clock));
+    if (!bucket.allow()) return; // drop the whole reassembled packet
 
     Packet p;
     try {

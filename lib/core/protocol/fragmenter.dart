@@ -58,17 +58,43 @@ class _Partial {
   final int count;
   final Map<int, Uint8List> chunks = {};
   final DateTime startedAt;
+  int bufferedBytes = 0;
   _Partial(this.count, this.startedAt);
 }
 
 /// Per-peer fragment reassembly with timeout for stale partials.
+///
+/// Bounded against a fragment-flood memory DoS: since the mesh router rate-
+/// limits per REASSEMBLED PACKET (not per fragment, so a legitimately large
+/// packet split into many small frames isn't rate-limit-dropped mid-transfer;
+/// see MeshRouter._onFrame), an attacker could otherwise open unbounded
+/// concurrent partial reassemblies — or a few partials each declaring a huge
+/// fragment count — and grow memory without ever completing a packet (which
+/// is the only place tokens get charged). [maxConcurrentPartials] bounds the
+/// number of in-flight (from, fragId) reassemblies; [maxBufferedBytes] bounds
+/// the total bytes buffered across all of them. Both are checked only when a
+/// NEW partial would be created (the first fragment of a fresh fragId) — if
+/// the cap would be exceeded, that fragment is dropped and no slot is
+/// allocated for it. Once a partial has been admitted, its later fragments
+/// are never rejected by these caps: an in-progress, already-buffered
+/// reassembly is never aborted mid-flight (that would just strand its bytes
+/// until the timeout anyway, with nothing gained) — it can only be evicted
+/// by the existing timeout prune. This bounds how much NEW memory an
+/// attacker can commit, while letting legitimate in-flight fragmented
+/// packets (e.g. a file chunk) run to completion even if the global total
+/// climbs past the cap while they do.
 class Reassembler {
   final Duration timeout;
+  final int maxConcurrentPartials;
+  final int maxBufferedBytes;
   final DateTime Function() _clock;
   final Map<String, _Partial> _partials = {};
+  int _totalBufferedBytes = 0;
 
   Reassembler({
     this.timeout = const Duration(seconds: 30),
+    this.maxConcurrentPartials = 256,
+    this.maxBufferedBytes = 8 * 1024 * 1024,
     DateTime Function()? clock,
   }) : _clock = clock ?? DateTime.now;
 
@@ -101,19 +127,44 @@ class Reassembler {
       throw PacketFormatException('bad fragment index $index/$count');
     }
     final now = _clock();
-    _partials.removeWhere(
-        (_, p) => now.difference(p.startedAt) > timeout);
+    for (final entry in _partials.entries.toList()) {
+      if (now.difference(entry.value.startedAt) > timeout) {
+        _totalBufferedBytes -= entry.value.bufferedBytes;
+        _partials.remove(entry.key);
+      }
+    }
 
     final key = '$from/$fragIdHex';
-    final partial = _partials.putIfAbsent(key, () => _Partial(count, now));
-    if (partial.count != count) {
+    final chunk =
+        Uint8List.fromList(frame.sublist(LinkFramer.fragmentHeaderLength));
+    var partial = _partials[key];
+    if (partial == null) {
+      // First fragment of a new fragId: enforce both caps before allocating
+      // a new reassembly slot. Silently drop (mirrors token-bucket denial)
+      // rather than throw — a capacity limit isn't a malformed frame. Once a
+      // partial has been admitted here, its later fragments are never
+      // rejected by these caps — only the timeout prune can evict it — so a
+      // legitimate in-flight fragmented packet is never stuck partway
+      // through by a cap that was fine at admission time but crossed later
+      // by unrelated partials' growth.
+      if (_partials.length >= maxConcurrentPartials) return null;
+      if (_totalBufferedBytes + chunk.length > maxBufferedBytes) return null;
+      partial = _Partial(count, now);
+      _partials[key] = partial;
+    } else if (partial.count != count) {
+      _totalBufferedBytes -= partial.bufferedBytes;
       _partials.remove(key);
       throw PacketFormatException('fragment count mismatch');
     }
-    partial.chunks[index] =
-        Uint8List.fromList(frame.sublist(LinkFramer.fragmentHeaderLength));
+
+    final previous = partial.chunks[index];
+    final deltaBytes = chunk.length - (previous?.length ?? 0);
+    partial.chunks[index] = chunk;
+    partial.bufferedBytes += deltaBytes;
+    _totalBufferedBytes += deltaBytes;
     if (partial.chunks.length < count) return null;
 
+    _totalBufferedBytes -= partial.bufferedBytes;
     _partials.remove(key);
     final out = BytesBuilder();
     for (var i = 0; i < count; i++) {

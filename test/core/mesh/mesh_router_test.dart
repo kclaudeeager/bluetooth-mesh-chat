@@ -279,4 +279,53 @@ void main() {
     expect(b.router.directPeers.containsValue(await a.identity.deviceId),
         isFalse);
   });
+
+  test(
+      'a packet fragmenting into more frames than the rate-limit burst still '
+      'delivers (rate-limit is per reassembled packet, not per fragment)',
+      () async {
+    // At mtu 64 the ~3 KB encoded packet splits into ~60 link frames — well
+    // past the TokenBucket burst of 40. Before rate-limiting moved to per-
+    // reassembled-packet, the tail frames were token-dropped and the packet
+    // never reassembled. It must now deliver end-to-end.
+    final net = InMemoryNetwork()..mtu = 64;
+    final a = await Node.create(net, 'A');
+    final b = await Node.create(net, 'B');
+    net.link('A', 'B');
+    await settle(40);
+
+    final big = Uint8List.fromList(List.generate(3000, (i) => i % 256));
+    await a.router.sendPacket(
+      type: PacketType.message,
+      recipient: await b.identity.deviceId,
+      payload: big,
+    );
+    await settle(40);
+    expect(b.delivered.single.payload, big);
+  });
+
+  test('completed packets are still rate-limited per peer', () async {
+    // Freeze B's clock so its per-peer TokenBucket never refills: once the
+    // burst is spent, further completed packets from A are dropped — proving
+    // rate-limiting still applies to reassembled packets after the move.
+    final now = DateTime.now();
+    final net = InMemoryNetwork();
+    final a = await Node.create(net, 'A');
+    final b = await Node.create(net, 'B', clock: () => now);
+    net.link('A', 'B');
+    await settle();
+
+    final recipient = await b.identity.deviceId;
+    for (var i = 0; i < 60; i++) {
+      await a.router.sendPacket(
+        type: PacketType.message,
+        recipient: recipient,
+        payload: Uint8List.fromList([i % 256]),
+      );
+    }
+    await settle(40);
+    // Burst is 40 and the frozen clock prevents any refill, so B cannot have
+    // delivered all 60 — rate-limiting is still active on completed packets.
+    expect(b.delivered.length, lessThan(60));
+  });
 }

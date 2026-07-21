@@ -118,4 +118,64 @@ void main() {
     expect(() => re.accept('p', badFragmentFrame(index: 5, count: 5)),
         throwsA(isA<PacketFormatException>()));
   });
+
+  test('reassembler rejects new partials past the concurrent-partials cap',
+      () {
+    final re = Reassembler(maxConcurrentPartials: 2);
+    // Three different peers each start a fresh (from,fragId) partial by
+    // sending only the first fragment of a multi-fragment packet.
+    final f1 = framer.frame(bytesOf(1200), 200);
+    final f2 = framer.frame(bytesOf(1200), 200);
+    final f3 = framer.frame(bytesOf(1200), 200);
+
+    expect(re.accept('peerA', f1.first), isNull); // partial 1/2 accepted
+    expect(re.accept('peerB', f2.first), isNull); // partial 2/2 accepted
+    expect(re.accept('peerC', f3.first), isNull); // cap reached: dropped
+
+    // peerC's partial was never allocated, so completing peerA's and
+    // peerB's partials still works...
+    Uint8List? outA, outB;
+    for (final f in f1.sublist(1)) {
+      outA = re.accept('peerA', f);
+    }
+    for (final f in f2.sublist(1)) {
+      outB = re.accept('peerB', f);
+    }
+    expect(outA, bytesOf(1200));
+    expect(outB, bytesOf(1200));
+
+    // ...but peerC's fragments never reassemble: its first fragment was
+    // dropped for capacity, so the remainder can never complete.
+    Uint8List? outC;
+    for (final f in f3.sublist(1)) {
+      outC = re.accept('peerC', f);
+    }
+    expect(outC, isNull);
+  });
+
+  test('reassembler rejects new partials past the buffered-bytes cap', () {
+    final frames = framer.frame(bytesOf(1200), 200);
+    final chunkBytes = frames.first.length - LinkFramer.fragmentHeaderLength;
+    // Cap sized to fit exactly one partial's first chunk and nothing more.
+    final re = Reassembler(maxBufferedBytes: chunkBytes);
+
+    expect(re.accept('peerA', frames.first), isNull); // fits under the cap
+
+    // A second peer's partial would need to buffer its own first chunk on
+    // top of peerA's already-buffered bytes → over the cap → dropped.
+    final otherFrames = framer.frame(bytesOf(1200), 200);
+    expect(re.accept('peerB', otherFrames.first), isNull);
+    Uint8List? outB;
+    for (final f in otherFrames.sublist(1)) {
+      outB = re.accept('peerB', f);
+    }
+    expect(outB, isNull); // peerB's first chunk was never buffered
+
+    // peerA's own partial is unaffected and still completes.
+    Uint8List? outA;
+    for (final f in frames.sublist(1)) {
+      outA = re.accept('peerA', f);
+    }
+    expect(outA, bytesOf(1200));
+  });
 }
