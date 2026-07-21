@@ -86,4 +86,52 @@ void main() {
     );
     expect(codec.decode(codec.encode(p)).isBroadcast, isTrue);
   });
+
+  test('encode rejects payload larger than maxPayload', () {
+    final huge = Packet(
+      version: 1,
+      type: PacketType.message,
+      ttl: 7,
+      flags: 0,
+      messageId: Uint8List(8),
+      senderId: DeviceId.fromHex('aabbccddeeff0011'),
+      recipientId: DeviceId.fromHex('1100ffeeddccbbaa'),
+      timestamp: 0,
+      payload: Uint8List(PacketCodec.maxPayload + 1),
+      signature: Uint8List(64),
+    );
+    expect(() => codec.encode(huge),
+        throwsA(isA<PacketFormatException>()));
+  });
+
+  test('constructor defensively copies messageId/payload/signature', () {
+    final mid = Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]);
+    final pay = Uint8List.fromList([9, 9, 9]);
+    final sig = Uint8List(64)..[0] = 1;
+    final p = Packet(
+      version: 1,
+      type: PacketType.message,
+      ttl: 7,
+      flags: 0,
+      messageId: mid,
+      senderId: DeviceId.fromHex('aabbccddeeff0011'),
+      recipientId: DeviceId.fromHex('1100ffeeddccbbaa'),
+      timestamp: 0,
+      payload: pay,
+      signature: sig,
+    );
+    mid[0] = 99;
+    pay[0] = 99;
+    sig[0] = 99;
+    expect(p.messageId[0], 1);
+    expect(p.payload[0], 9);
+    expect(p.signature[0], 1);
+  });
+
+  test('copyWith sibling does not share buffers with original', () {
+    final p = samplePacket();
+    final relayed = p.copyWith(ttl: p.ttl - 1);
+    relayed.payload[0] = 123;
+    expect(p.payload[0], isNot(123)); // original unaffected
+  });
 }

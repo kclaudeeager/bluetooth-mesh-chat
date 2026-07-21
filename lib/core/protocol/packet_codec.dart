@@ -20,6 +20,10 @@ class PacketCodec {
   const PacketCodec();
 
   Uint8List encode(Packet p) {
+    if (p.payload.length > maxPayload) {
+      throw PacketFormatException(
+          'payload too large: ${p.payload.length} > $maxPayload');
+    }
     final out = Uint8List(headerLength + p.payload.length + signatureLength);
     final bd = ByteData.view(out.buffer);
     out[0] = p.version;

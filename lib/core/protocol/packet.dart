@@ -52,17 +52,19 @@ class Packet {
     required this.type,
     required this.ttl,
     required this.flags,
-    required this.messageId,
+    required Uint8List messageId,
     required this.senderId,
     required this.recipientId,
     required this.timestamp,
-    required this.payload,
-    required this.signature,
-  }) {
-    if (messageId.length != 8) {
+    required Uint8List payload,
+    required Uint8List signature,
+  })  : messageId = Uint8List.fromList(messageId),
+        payload = Uint8List.fromList(payload),
+        signature = Uint8List.fromList(signature) {
+    if (this.messageId.length != 8) {
       throw ArgumentError('messageId must be 8 bytes');
     }
-    if (signature.length != 64) {
+    if (this.signature.length != 64) {
       throw ArgumentError('signature must be 64 bytes');
     }
   }
