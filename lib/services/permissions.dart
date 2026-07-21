@@ -70,24 +70,43 @@ BlePermissionStatus aggregateBlePermissionStatus(
 /// requesting it on Android 12+ would prompt unnecessarily and defeat the
 /// `neverForLocation` scan flag's privacy intent.
 ///
+/// iOS has none of `bluetoothScan`/`bluetoothConnect`/`bluetoothAdvertise` —
+/// those are Android-only permission_handler entries. Requesting them on iOS
+/// doesn't trigger the system prompt at all; `permission_handler` reports
+/// them as `permanentlyDenied` immediately (they're simply unsupported on
+/// this platform), which used to send the onboarding gate straight to its
+/// "permanently denied" dead end without the user ever seeing an OS prompt.
+/// iOS instead has a single [Permission.bluetooth] covering all Bluetooth
+/// use, gated by `NSBluetoothAlwaysUsageDescription` in `Info.plist`.
+///
 /// Extracted as a standalone pure function (rather than left inline inside
 /// the plugin-touching class) specifically so it can be unit-tested without
 /// the real `permission_handler`/`device_info_plus` plugins — see
 /// `test/services/permissions_test.dart`.
 List<Permission> requiredBlePermissions({
   required bool isAndroid,
+  required bool isIOS,
   required int androidSdkInt,
 }) {
-  final permissions = <Permission>[
-    Permission.bluetoothScan,
-    Permission.bluetoothConnect,
-    Permission.bluetoothAdvertise,
-    Permission.notification,
-  ];
-  if (isAndroid && androidSdkInt <= 30) {
-    permissions.add(Permission.locationWhenInUse);
+  if (isIOS) {
+    // iOS: a single Bluetooth permission; scan/connect/advertise are
+    // Android-only and would report permanentlyDenied without prompting.
+    return const <Permission>[Permission.bluetooth, Permission.notification];
   }
-  return permissions;
+  if (isAndroid) {
+    final permissions = <Permission>[
+      Permission.bluetoothScan,
+      Permission.bluetoothConnect,
+      Permission.bluetoothAdvertise,
+      Permission.notification,
+    ];
+    if (androidSdkInt <= 30) {
+      permissions.add(Permission.locationWhenInUse);
+    }
+    return permissions;
+  }
+  // Desktop/other platforms: no Bluetooth-specific runtime permission model.
+  return const <Permission>[Permission.notification];
 }
 
 /// Thin [BlePermissions] implementation backed by the real
@@ -109,9 +128,11 @@ class PermissionHandlerBlePermissions implements BlePermissions {
 
   Future<List<Permission>> _requiredPermissions() async {
     final isAndroid = Platform.isAndroid;
+    final isIOS = Platform.isIOS;
     final sdkInt = isAndroid ? await _androidSdkInt() : 0;
     return requiredBlePermissions(
       isAndroid: isAndroid,
+      isIOS: isIOS,
       androidSdkInt: sdkInt,
     );
   }

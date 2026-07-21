@@ -140,32 +140,55 @@ void main() {
     },
   );
 
-  testWidgets('a permanently-denied permission shows settings-directed copy', (
-    tester,
-  ) async {
-    final blePermissions = FakeBlePermissions(
-      requestResult: BlePermissionStatus.permanentlyDenied,
-    );
+  testWidgets(
+    'a permanently-denied permission shows settings-directed copy and an '
+    'Open Settings action, and does not advance to HomeScreen',
+    (tester) async {
+      final blePermissions = FakeBlePermissions(
+        requestResult: BlePermissionStatus.permanentlyDenied,
+      );
 
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: testOverrides(blePermissions: blePermissions),
-        child: const App(),
-      ),
-    );
-    await tester.pumpAndSettle();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: testOverrides(blePermissions: blePermissions),
+          child: const App(),
+        ),
+      );
+      await tester.pumpAndSettle();
 
-    await tester.tap(find.byKey(const Key('onboarding-continue-name-button')));
-    await tester.pumpAndSettle();
-    await tester.tap(
-      find.byKey(const Key('onboarding-request-permission-button')),
-    );
-    await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const Key('onboarding-continue-name-button')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const Key('onboarding-request-permission-button')),
+      );
+      await tester.pumpAndSettle();
 
-    expect(
-      find.byKey(const Key('onboarding-permission-status-denied')),
-      findsOneWidget,
-    );
-    expect(find.textContaining('settings'), findsOneWidget);
-  });
+      expect(
+        find.byKey(const Key('onboarding-permission-status-denied')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Settings'), findsWidgets);
+
+      // The permanentlyDenied state must offer an "Open Settings" action
+      // (iOS never re-shows its own permission prompt once denied, so
+      // Retry alone would be a dead end) and must not silently advance
+      // past the permission gate.
+      expect(
+        find.byKey(const Key('onboarding-open-settings-button')),
+        findsOneWidget,
+      );
+      expect(find.text('Open Settings'), findsOneWidget);
+      expect(find.byKey(const Key('onboarding-finish-button')), findsNothing);
+      expect(find.byKey(const Key('home-screen')), findsNothing);
+
+      // Retry is still offered alongside Open Settings (useful on Android,
+      // and for the very first iOS prompt).
+      expect(
+        find.byKey(const Key('onboarding-retry-permission-button')),
+        findsOneWidget,
+      );
+    },
+  );
 }

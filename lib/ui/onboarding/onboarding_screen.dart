@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:permission_handler/permission_handler.dart'
+    show openAppSettings;
 
 import '../../app/providers.dart';
 import '../../services/permissions.dart';
@@ -62,6 +64,14 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
       _requestingPermission = false;
       _permissionStatus = status;
     });
+  }
+
+  /// Sends the user to this app's OS settings page, for the
+  /// `permanentlyDenied` case where the OS will no longer show its own
+  /// permission prompt (notably iOS, which never re-prompts once a
+  /// permission has been denied once).
+  Future<void> _openSettings() async {
+    await openAppSettings();
   }
 
   Future<void> _finish() async {
@@ -154,17 +164,32 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
             Text(
               key: const Key('onboarding-permission-status-denied'),
               status == BlePermissionStatus.permanentlyDenied
-                  ? 'Permission permanently denied. Please enable it from '
-                        'this app\'s settings.'
+                  ? 'Bluetooth permission was denied. Please enable '
+                        'Bluetooth for this app in Settings to continue.'
                   : 'Permission denied. Bluetooth Chat cannot find nearby '
                         'devices without it.',
             ),
             const SizedBox(height: 16),
-            FilledButton(
-              key: const Key('onboarding-retry-permission-button'),
-              onPressed: _requestingPermission ? null : _requestPermissions,
-              child: const Text('Try again'),
-            ),
+            if (status == BlePermissionStatus.permanentlyDenied)
+              FilledButton(
+                key: const Key('onboarding-open-settings-button'),
+                onPressed: _openSettings,
+                child: const Text('Open Settings'),
+              )
+            else
+              FilledButton(
+                key: const Key('onboarding-retry-permission-button'),
+                onPressed: _requestingPermission ? null : _requestPermissions,
+                child: const Text('Try again'),
+              ),
+            if (status == BlePermissionStatus.permanentlyDenied) ...[
+              const SizedBox(height: 8),
+              TextButton(
+                key: const Key('onboarding-retry-permission-button'),
+                onPressed: _requestingPermission ? null : _requestPermissions,
+                child: const Text('Try again'),
+              ),
+            ],
           ],
         ],
       ),
