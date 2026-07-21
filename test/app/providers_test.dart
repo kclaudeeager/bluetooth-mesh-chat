@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:typed_data';
+
 import 'package:bluetooth_chat/app/null_transport.dart';
 import 'package:bluetooth_chat/app/providers.dart';
 import 'package:bluetooth_chat/data/app_database.dart';
@@ -11,6 +14,44 @@ import 'package:flutter_test/flutter_test.dart';
 import '../support/fake_secure_storage.dart';
 import '../support/in_memory_network.dart';
 import '../support/test_nodes.dart' show settle;
+
+/// A [Transport] whose [start] always throws, standing in for
+/// `BleTransport.start()` failing because Bluetooth is off or the runtime
+/// permission was denied (Phase 2b Task 6). Used to prove
+/// [chatSystemProvider] tolerates that failure rather than surfacing an
+/// `AsyncError` and leaving the app on a hard error screen.
+class _FailingStartTransport implements Transport {
+  final _peerEvents = StreamController<PeerEvent>.broadcast();
+  final _inbound = StreamController<InboundFrame>.broadcast();
+
+  @override
+  Stream<PeerEvent> get peerEvents => _peerEvents.stream;
+
+  @override
+  Stream<InboundFrame> get inbound => _inbound.stream;
+
+  @override
+  Set<PeerId> get connectedPeers => const <PeerId>{};
+
+  @override
+  Future<void> send(PeerId peer, Uint8List frame) async {
+    throw StateError('_FailingStartTransport has no peers; cannot send to $peer');
+  }
+
+  @override
+  int mtuFor(PeerId peer) => 512;
+
+  @override
+  Future<void> start() async {
+    throw StateError('simulated: Bluetooth is off / permission denied');
+  }
+
+  @override
+  Future<void> stop() async {
+    await _peerEvents.close();
+    await _inbound.close();
+  }
+}
 
 /// `IdentityStore`'s private secure-storage key, duplicated here the same
 /// way `test/services/identity_store_test.dart` does, to plant a corrupted
@@ -196,6 +237,41 @@ void main() {
       final asyncValue = container.read(identityProvider);
       expect(asyncValue.hasError, isTrue);
       expect(asyncValue.error, isA<IdentityCorruptedException>());
+    });
+  });
+
+  group('transport start() failure tolerance (Phase 2b Task 6)', () {
+    test(
+        'chatSystemProvider still resolves — and transportAvailable/'
+        'bluetoothAvailableProvider reflect false — when the transport\'s '
+        'start() throws (e.g. Bluetooth off / permission denied)', () async {
+      final container = _buildContainer(_FailingStartTransport());
+
+      // Composition root itself must not surface an AsyncError.
+      final system = await container.read(chatSystemProvider.future);
+      expect(system.transportAvailable, isFalse);
+
+      // The chat service/message repository still work end-to-end even
+      // though the mesh has no peers (send-to-self via Nearby).
+      await system.chatService.sendNearby('hi, offline');
+      final nearbyRows = await system.messageRepository
+          .watchConversation(MessageRepository.nearbyConversationId)
+          .first;
+      expect(nearbyRows, hasLength(1));
+
+      final available =
+          await container.read(bluetoothAvailableProvider.future);
+      expect(available, isFalse);
+    });
+
+    test(
+        'bluetoothAvailableProvider reflects true when the transport starts '
+        'successfully', () async {
+      final container = _buildContainer(NullTransport());
+
+      final available =
+          await container.read(bluetoothAvailableProvider.future);
+      expect(available, isTrue);
     });
   });
 }

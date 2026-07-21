@@ -28,6 +28,9 @@
 library;
 
 import 'dart:async';
+import 'dart:developer' as developer;
+import 'dart:io' show Platform;
+import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -45,6 +48,7 @@ import '../data/message_repository.dart';
 import '../services/chat_service.dart';
 import '../services/identity_store.dart';
 import '../services/permissions.dart';
+import '../transport/ble/ble_transport.dart';
 import 'null_transport.dart';
 
 /// Disables Riverpod's built-in automatic retry-with-backoff for every
@@ -142,15 +146,24 @@ final blePermissionsProvider = Provider<BlePermissions>((ref) {
 
 /// The mesh transport.
 ///
-/// THERE IS NO BLE TRANSPORT YET. [NullTransport] is a placeholder — no
-/// peers ever, every send throws — that lets the rest of the graph
-/// (identity, persistence, router, chat service) start up and be exercised
-/// end-to-end without hardware. It will be replaced by `BleTransport` in
-/// Phase 2b; nothing else in this file depends on anything beyond the
-/// [Transport] interface, so that swap is local to this one provider.
-/// Tests override this with a transport they can drive directly (e.g. an
-/// `InMemoryNetwork` node).
-final transportProvider = Provider<Transport>((ref) => NullTransport());
+/// Platform-gated (Phase 2b Task 6): [BleTransport] on Android and iOS —
+/// the only platforms `bluetooth_low_energy` actually supports a dual
+/// central+peripheral GATT role on — and [NullTransport] everywhere else
+/// (macOS/Windows/Linux/web), so a desktop/web build still composes (no
+/// peers ever, but nothing crashes).
+///
+/// This also covers `flutter test`: the test runner executes on the host
+/// (macOS/Linux/Windows), so `Platform.isAndroid`/`Platform.isIOS` are both
+/// false there and this resolves to [NullTransport] by default — exactly
+/// what every existing widget/unit test expects. Tests that want a
+/// transport they can drive directly (e.g. an `InMemoryNetwork` node)
+/// override this provider explicitly, same as before.
+final transportProvider = Provider<Transport>((ref) {
+  if (Platform.isAndroid || Platform.isIOS) {
+    return BleTransport();
+  }
+  return NullTransport();
+});
 
 /// Holds every object [chatSystemProvider] constructs, once fully wired and
 /// started. UI code (Phase 2b) reads from this (directly, or via the
@@ -164,6 +177,16 @@ class ChatSystem {
   final MessageRepository messageRepository;
   final ChatService chatService;
 
+  /// Whether the underlying transport's `start()` actually came up (Phase
+  /// 2b Task 6). `true` for [NullTransport] (a no-op `start()` that never
+  /// fails) and for a [BleTransport] whose radio init succeeded; `false`
+  /// when [BleTransport.start] threw (Bluetooth off, permission denied,
+  /// unsupported hardware) and [_ResilientTransport] swallowed it so the
+  /// rest of the graph could still compose. See [bluetoothAvailableProvider]
+  /// for the reactive projection UI code can watch to show a "Bluetooth
+  /// unavailable" indication instead of a hard error screen.
+  final bool transportAvailable;
+
   const ChatSystem({
     required this.identity,
     required this.router,
@@ -171,7 +194,71 @@ class ChatSystem {
     required this.forwardQueue,
     required this.messageRepository,
     required this.chatService,
+    required this.transportAvailable,
   });
+}
+
+/// Wraps a [Transport] so a failure in [start] never propagates out of
+/// [MeshRouter.start] and aborts [chatSystemProvider]'s composition.
+///
+/// `BleTransport.start()` calls straight into the `bluetooth_low_energy`
+/// plugin's `startAdvertising`/`startDiscovery`, which can throw if
+/// Bluetooth is off, the runtime permission was denied, or the hardware
+/// doesn't support peripheral mode (see that class's doc, "What is and
+/// isn't verified"). `lib/core`'s `MeshRouter.start()` is `await
+/// transport.start()` unguarded, and per this phase's plan must not be
+/// modified — so the guard lives here, at the composition-root boundary,
+/// instead: wrap the transport itself so its own `start()` never throws,
+/// and remember whether it actually came up ([isAvailable]) so the UI can
+/// surface a non-fatal indication rather than the app failing to boot.
+///
+/// The mesh simply won't discover or connect to anything until the
+/// underlying issue is resolved and the app is relaunched (there is no
+/// retry loop here — keeping this simple is deliberate for this phase; see
+/// plan Task 6).
+class _ResilientTransport implements Transport {
+  _ResilientTransport(this._inner);
+
+  final Transport _inner;
+  bool _available = false;
+
+  /// Whether [_inner]'s [start] completed without throwing. `false` until
+  /// [start] has actually been called.
+  bool get isAvailable => _available;
+
+  @override
+  Stream<PeerEvent> get peerEvents => _inner.peerEvents;
+
+  @override
+  Stream<InboundFrame> get inbound => _inner.inbound;
+
+  @override
+  Set<PeerId> get connectedPeers => _inner.connectedPeers;
+
+  @override
+  Future<void> send(PeerId peer, Uint8List frame) => _inner.send(peer, frame);
+
+  @override
+  int mtuFor(PeerId peer) => _inner.mtuFor(peer);
+
+  @override
+  Future<void> start() async {
+    try {
+      await _inner.start();
+      _available = true;
+    } catch (e, st) {
+      _available = false;
+      developer.log(
+        'Transport failed to start (Bluetooth off / permission denied?): $e',
+        name: 'ChatSystem',
+        error: e,
+        stackTrace: st,
+      );
+    }
+  }
+
+  @override
+  Future<void> stop() => _inner.stop();
 }
 
 /// The composition root. Performs every async construction/hydration/start
@@ -182,8 +269,10 @@ class ChatSystem {
 /// 2. construct [DriftContactStore]/[DriftForwardQueue] over
 ///    [appDatabaseProvider] and `await` their `init()` (hydrate from disk)
 ///    — required before a [MeshRouter] is allowed to use them.
-/// 3. construct [MeshRouter] from the identity, [transportProvider], and
-///    the now-hydrated stores, and `await router.start()`.
+/// 3. construct [MeshRouter] from the identity, [transportProvider] wrapped
+///    in [_ResilientTransport] (so a transport `start()` failure — see that
+///    class's doc — can't abort composition), and the now-hydrated stores,
+///    and `await router.start()`.
 /// 4. construct [MessageRepository] over the same database.
 /// 5. construct [ChatService] and `await chatService.start()` (subscribes
 ///    to `router.delivered`).
@@ -202,7 +291,10 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
   await contactStore.init();
   await forwardQueue.init();
 
-  final transport = ref.watch(transportProvider);
+  // Wrapped so BleTransport.start() throwing (Bluetooth off, permission
+  // denied) can't propagate out of router.start() and fail this whole
+  // FutureProvider — see _ResilientTransport's doc.
+  final transport = _ResilientTransport(ref.watch(transportProvider));
   final router = MeshRouter(
     identity: identity,
     transport: transport,
@@ -232,6 +324,7 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
     forwardQueue: forwardQueue,
     messageRepository: messageRepository,
     chatService: chatService,
+    transportAvailable: transport.isAvailable,
   );
 }, retry: _noRetry);
 
@@ -290,6 +383,17 @@ final messageRepositoryProvider = FutureProvider<MessageRepository>(
 /// needs the chat service.
 final chatServiceProvider = FutureProvider<ChatService>(
   (ref) async => (await ref.watch(chatSystemProvider.future)).chatService,
+  retry: _noRetry,
+);
+
+/// Convenience projection of [chatSystemProvider] for UI code that wants to
+/// show a non-fatal "Bluetooth unavailable — turn it on to connect"
+/// indication (Phase 2b Task 6) instead of a hard error screen when the
+/// transport failed to start. See [ChatSystem.transportAvailable] /
+/// [_ResilientTransport] for why a failed `start()` doesn't already surface
+/// as an `AsyncError` here.
+final bluetoothAvailableProvider = FutureProvider<bool>(
+  (ref) async => (await ref.watch(chatSystemProvider.future)).transportAvailable,
   retry: _noRetry,
 );
 
