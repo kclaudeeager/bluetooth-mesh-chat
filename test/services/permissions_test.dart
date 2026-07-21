@@ -68,6 +68,69 @@ void main() {
     });
   });
 
+  group('requiredBlePermissions', () {
+    const basePermissions = [
+      Permission.bluetoothScan,
+      Permission.bluetoothConnect,
+      Permission.bluetoothAdvertise,
+      Permission.notification,
+    ];
+
+    test('Android sdk 30 includes locationWhenInUse alongside the base set', () {
+      final permissions = requiredBlePermissions(
+        isAndroid: true,
+        androidSdkInt: 30,
+      );
+
+      expect(
+        permissions,
+        containsAll([...basePermissions, Permission.locationWhenInUse]),
+      );
+      expect(permissions, contains(Permission.locationWhenInUse));
+    });
+
+    test('Android sdk 23 includes locationWhenInUse', () {
+      final permissions = requiredBlePermissions(
+        isAndroid: true,
+        androidSdkInt: 23,
+      );
+
+      expect(permissions, contains(Permission.locationWhenInUse));
+    });
+
+    test('Android sdk 31 does not include location', () {
+      final permissions = requiredBlePermissions(
+        isAndroid: true,
+        androidSdkInt: 31,
+      );
+
+      expect(permissions, isNot(contains(Permission.locationWhenInUse)));
+      expect(permissions, unorderedEquals(basePermissions));
+    });
+
+    test('Android sdk 33 does not include location', () {
+      final permissions = requiredBlePermissions(
+        isAndroid: true,
+        androidSdkInt: 33,
+      );
+
+      expect(permissions, isNot(contains(Permission.locationWhenInUse)));
+      expect(permissions, unorderedEquals(basePermissions));
+    });
+
+    test('non-Android platform never includes location, regardless of sdk', () {
+      for (final sdk in [0, 23, 30, 31, 33]) {
+        final permissions = requiredBlePermissions(
+          isAndroid: false,
+          androidSdkInt: sdk,
+        );
+
+        expect(permissions, isNot(contains(Permission.locationWhenInUse)));
+        expect(permissions, unorderedEquals(basePermissions));
+      }
+    });
+  });
+
   group('FakeBlePermissions', () {
     test('request() returns the scripted result and records the call', () async {
       final fake = FakeBlePermissions(

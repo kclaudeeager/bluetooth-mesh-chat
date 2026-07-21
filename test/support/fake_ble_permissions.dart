@@ -11,7 +11,7 @@ import 'package:bluetooth_chat/services/permissions.dart';
 class FakeBlePermissions implements BlePermissions {
   FakeBlePermissions({
     this.requestResult = BlePermissionStatus.granted,
-    this.statusResult = BlePermissionStatus.denied,
+    this.statusResult = BlePermissionStatus.granted,
   });
 
   /// The value the next [request] call resolves to.

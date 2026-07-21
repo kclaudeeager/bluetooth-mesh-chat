@@ -1,3 +1,6 @@
+import 'dart:io' show Platform;
+
+import 'package:device_info_plus/device_info_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 /// Aggregate result of checking or requesting the BLE mesh's runtime
@@ -51,38 +54,79 @@ BlePermissionStatus aggregateBlePermissionStatus(
   return BlePermissionStatus.denied;
 }
 
-/// The permissions the BLE mesh transport requires.
+/// The runtime BLE permissions to request for this platform/OS version.
 ///
-/// On Android versions where a given permission doesn't apply (e.g.
-/// `bluetoothScan`/`bluetoothConnect`/`bluetoothAdvertise` are no-ops below
-/// API 31, `notification` is a no-op below API 33), `permission_handler`
-/// reports them as already granted, so [aggregateBlePermissionStatus] treats
-/// them the same as any other granted permission — no special-casing needed
-/// here.
-const _requiredPermissions = <Permission>[
-  Permission.bluetoothScan,
-  Permission.bluetoothConnect,
-  Permission.bluetoothAdvertise,
-  Permission.notification,
-];
+/// On Android versions where `bluetoothScan`/`bluetoothConnect`/
+/// `bluetoothAdvertise` don't apply (below API 31) or `notification` doesn't
+/// apply (below API 33), `permission_handler` reports them as already
+/// granted, so [aggregateBlePermissionStatus] treats them the same as any
+/// other granted permission — no special-casing needed for those.
+///
+/// Location, however, needs explicit version branching: on Android API
+/// 23-30, BLE scanning returns zero results unless `ACCESS_FINE_LOCATION` is
+/// granted at runtime, regardless of what the Bluetooth permissions report —
+/// this is exactly why the manifest declares that permission with
+/// `maxSdkVersion=30`. So it's only added to the required set on API <= 30;
+/// requesting it on Android 12+ would prompt unnecessarily and defeat the
+/// `neverForLocation` scan flag's privacy intent.
+///
+/// Extracted as a standalone pure function (rather than left inline inside
+/// the plugin-touching class) specifically so it can be unit-tested without
+/// the real `permission_handler`/`device_info_plus` plugins — see
+/// `test/services/permissions_test.dart`.
+List<Permission> requiredBlePermissions({
+  required bool isAndroid,
+  required int androidSdkInt,
+}) {
+  final permissions = <Permission>[
+    Permission.bluetoothScan,
+    Permission.bluetoothConnect,
+    Permission.bluetoothAdvertise,
+    Permission.notification,
+  ];
+  if (isAndroid && androidSdkInt <= 30) {
+    permissions.add(Permission.locationWhenInUse);
+  }
+  return permissions;
+}
 
 /// Thin [BlePermissions] implementation backed by the real
 /// `permission_handler` plugin. Kept intentionally small — the only logic
-/// here is calling the plugin and delegating to
-/// [aggregateBlePermissionStatus]; everything testable is in that pure
-/// helper.
+/// here is resolving the platform/SDK version, calling the plugin, and
+/// delegating to [requiredBlePermissions] and
+/// [aggregateBlePermissionStatus]; everything testable is in those pure
+/// helpers.
 class PermissionHandlerBlePermissions implements BlePermissions {
+  PermissionHandlerBlePermissions({Future<int> Function()? androidSdkInt})
+    : _androidSdkInt = androidSdkInt ?? _resolveAndroidSdkInt;
+
+  final Future<int> Function() _androidSdkInt;
+
+  static Future<int> _resolveAndroidSdkInt() async {
+    final info = await DeviceInfoPlugin().androidInfo;
+    return info.version.sdkInt;
+  }
+
+  Future<List<Permission>> _requiredPermissions() async {
+    final isAndroid = Platform.isAndroid;
+    final sdkInt = isAndroid ? await _androidSdkInt() : 0;
+    return requiredBlePermissions(
+      isAndroid: isAndroid,
+      androidSdkInt: sdkInt,
+    );
+  }
+
   @override
   Future<BlePermissionStatus> request() async {
-    final results = await _requiredPermissions.request();
+    final permissions = await _requiredPermissions();
+    final results = await permissions.request();
     return aggregateBlePermissionStatus(results.values);
   }
 
   @override
   Future<BlePermissionStatus> status() async {
-    final statuses = await Future.wait(
-      _requiredPermissions.map((p) => p.status),
-    );
+    final permissions = await _requiredPermissions();
+    final statuses = await Future.wait(permissions.map((p) => p.status));
     return aggregateBlePermissionStatus(statuses);
   }
 }
