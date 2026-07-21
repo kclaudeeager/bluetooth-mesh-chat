@@ -53,6 +53,46 @@ class _FailingStartTransport implements Transport {
   }
 }
 
+/// A [Transport] whose [start] returns a [Future] that never completes,
+/// standing in for `BleTransport.start()` *hanging forever* on iOS: the
+/// `bluetooth_low_energy` plugin's `start()` only resolves once a
+/// CoreBluetooth delegate callback fires, and nothing fires that callback
+/// when Bluetooth is off / the runtime permission is denied — so unlike
+/// [_FailingStartTransport] (which throws), this never throws and never
+/// completes at all. Used to prove [_ResilientTransport]'s start *timeout*
+/// (not just its try/catch) is what keeps [chatSystemProvider] from
+/// hanging too — see `startTimeoutProvider`.
+class _HangingStartTransport implements Transport {
+  final _peerEvents = StreamController<PeerEvent>.broadcast();
+  final _inbound = StreamController<InboundFrame>.broadcast();
+
+  @override
+  Stream<PeerEvent> get peerEvents => _peerEvents.stream;
+
+  @override
+  Stream<InboundFrame> get inbound => _inbound.stream;
+
+  @override
+  Set<PeerId> get connectedPeers => const <PeerId>{};
+
+  @override
+  Future<void> send(PeerId peer, Uint8List frame) async {
+    throw StateError('_HangingStartTransport has no peers; cannot send to $peer');
+  }
+
+  @override
+  int mtuFor(PeerId peer) => 512;
+
+  @override
+  Future<void> start() => Completer<void>().future;
+
+  @override
+  Future<void> stop() async {
+    await _peerEvents.close();
+    await _inbound.close();
+  }
+}
+
 /// `IdentityStore`'s private secure-storage key, duplicated here the same
 /// way `test/services/identity_store_test.dart` does, to plant a corrupted
 /// blob directly (there is no public API to do so).
@@ -64,7 +104,11 @@ const _identityKey = 'identity.v1';
 /// the container's disposal with `addTearDown` (this also exercises
 /// [chatSystemProvider]'s dispose hook, which stops the chat service and
 /// router, and [appDatabaseProvider]'s, which closes the database).
-ProviderContainer _buildContainer(Transport transport) {
+///
+/// [startTimeout], when given, overrides `startTimeoutProvider` — used by
+/// the hanging-start test below to shrink the 8s production timeout down
+/// to milliseconds so the test doesn't actually have to wait.
+ProviderContainer _buildContainer(Transport transport, {Duration? startTimeout}) {
   final container = ProviderContainer(
     overrides: [
       appDatabaseProvider.overrideWith((ref) {
@@ -74,6 +118,8 @@ ProviderContainer _buildContainer(Transport transport) {
       }),
       secureStorageProvider.overrideWithValue(FakeSecureStorage()),
       transportProvider.overrideWithValue(transport),
+      if (startTimeout != null)
+        startTimeoutProvider.overrideWithValue(startTimeout),
     ],
   );
   addTearDown(container.dispose);
@@ -272,6 +318,32 @@ void main() {
       final available =
           await container.read(bluetoothAvailableProvider.future);
       expect(available, isTrue);
+    });
+
+    test(
+        'chatSystemProvider still resolves — and transportAvailable/'
+        'bluetoothAvailableProvider reflect false — when the transport\'s '
+        'start() HANGS forever instead of throwing (the real iOS failure '
+        'mode: a CoreBluetooth delegate callback that never fires because '
+        'Bluetooth is off / permission denied), thanks to '
+        '_ResilientTransport\'s start timeout', () async {
+      final container = _buildContainer(
+        _HangingStartTransport(),
+        // Shrinks the 8s production default down to 100ms so this test
+        // doesn't actually wait — proves the timeout duration is
+        // injectable, not just that it eventually exists.
+        startTimeout: const Duration(milliseconds: 100),
+      );
+
+      // The key regression check: this must NOT hang forever. If
+      // _ResilientTransport only guarded against a throw (not a hang),
+      // this await would never complete and the test would time out.
+      final system = await container.read(chatSystemProvider.future);
+      expect(system.transportAvailable, isFalse);
+
+      final available =
+          await container.read(bluetoothAvailableProvider.future);
+      expect(available, isFalse);
     });
   });
 }

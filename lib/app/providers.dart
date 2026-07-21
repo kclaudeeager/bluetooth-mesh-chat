@@ -181,10 +181,13 @@ class ChatSystem {
   /// 2b Task 6). `true` for [NullTransport] (a no-op `start()` that never
   /// fails) and for a [BleTransport] whose radio init succeeded; `false`
   /// when [BleTransport.start] threw (Bluetooth off, permission denied,
-  /// unsupported hardware) and [_ResilientTransport] swallowed it so the
-  /// rest of the graph could still compose. See [bluetoothAvailableProvider]
-  /// for the reactive projection UI code can watch to show a "Bluetooth
-  /// unavailable" indication instead of a hard error screen.
+  /// unsupported hardware) OR timed out without ever completing (the iOS
+  /// hang described in [startTimeoutProvider]'s doc), and
+  /// [_ResilientTransport] swallowed it so the rest of the graph could
+  /// still compose. See [bluetoothAvailableProvider] for the reactive
+  /// projection UI code can watch to show a "Bluetooth unavailable"
+  /// indication instead of a hard error screen (or an endless loading
+  /// screen).
   final bool transportAvailable;
 
   const ChatSystem({
@@ -198,32 +201,71 @@ class ChatSystem {
   });
 }
 
-/// Wraps a [Transport] so a failure in [start] never propagates out of
-/// [MeshRouter.start] and aborts [chatSystemProvider]'s composition.
+/// How long [_ResilientTransport.start] waits for the wrapped transport's
+/// own `start()` before treating it as failed.
+///
+/// `BleTransport.start()` on iOS resolves only when a CoreBluetooth
+/// delegate callback fires — the `bluetooth_low_energy` plugin imposes no
+/// timeout of its own. When Bluetooth is off or the runtime permission is
+/// denied, that callback can simply never fire, so `start()` doesn't
+/// throw — it *hangs forever*. Left unbounded, that hang would propagate
+/// straight through `router.start()` into [chatSystemProvider], which
+/// would then never resolve, leaving the app stuck on its loading screen
+/// forever — exactly the failure mode [_ResilientTransport] exists to
+/// prevent (see its doc). 8 seconds is generous for a real radio to come
+/// up while still being far short of "forever".
+///
+/// Exposed as its own [Provider] (rather than a constant baked into
+/// [_ResilientTransport]) purely so tests can override it to a few
+/// milliseconds and exercise the timeout path without actually waiting 8
+/// seconds; see test/app/providers_test.dart's `_HangingStartTransport`
+/// test.
+final startTimeoutProvider = Provider<Duration>((ref) {
+  return const Duration(seconds: 8);
+});
+
+/// Wraps a [Transport] so neither a thrown failure nor a hang in [start]
+/// ever propagates out of [MeshRouter.start] and aborts
+/// [chatSystemProvider]'s composition.
 ///
 /// `BleTransport.start()` calls straight into the `bluetooth_low_energy`
 /// plugin's `startAdvertising`/`startDiscovery`, which can throw if
 /// Bluetooth is off, the runtime permission was denied, or the hardware
 /// doesn't support peripheral mode (see that class's doc, "What is and
-/// isn't verified"). `lib/core`'s `MeshRouter.start()` is `await
-/// transport.start()` unguarded, and per this phase's plan must not be
-/// modified — so the guard lives here, at the composition-root boundary,
-/// instead: wrap the transport itself so its own `start()` never throws,
-/// and remember whether it actually came up ([isAvailable]) so the UI can
-/// surface a non-fatal indication rather than the app failing to boot.
+/// isn't verified") — but on iOS it can also simply *hang forever* instead
+/// of throwing, because the plugin's `start()` only completes when a
+/// CoreBluetooth delegate callback fires, and nothing fires that callback
+/// when Bluetooth is off / the permission is denied (see
+/// [startTimeoutProvider]'s doc). `lib/core`'s `MeshRouter.start()` is
+/// `await transport.start()` unguarded, and per this phase's plan must not
+/// be modified — so the guard lives here, at the composition-root
+/// boundary, instead: wrap the transport itself so its own `start()`
+/// never throws AND never takes longer than [startTimeout], and remember
+/// whether it actually came up ([isAvailable]) so the UI can surface a
+/// non-fatal indication rather than the app failing to boot (or hanging on
+/// it forever).
 ///
 /// The mesh simply won't discover or connect to anything until the
 /// underlying issue is resolved and the app is relaunched (there is no
 /// retry loop here — keeping this simple is deliberate for this phase; see
 /// plan Task 6).
 class _ResilientTransport implements Transport {
-  _ResilientTransport(this._inner);
+  _ResilientTransport(
+    this._inner, {
+    this.startTimeout = const Duration(seconds: 8),
+  });
 
   final Transport _inner;
+
+  /// How long [start] waits for [_inner]'s own `start()` before treating it
+  /// as failed. See [startTimeoutProvider]'s doc for why this must be
+  /// injectable rather than a hard-coded constant.
+  final Duration startTimeout;
+
   bool _available = false;
 
-  /// Whether [_inner]'s [start] completed without throwing. `false` until
-  /// [start] has actually been called.
+  /// Whether [_inner]'s [start] completed (without throwing or timing out).
+  /// `false` until [start] has actually been called.
   bool get isAvailable => _available;
 
   @override
@@ -244,7 +286,17 @@ class _ResilientTransport implements Transport {
   @override
   Future<void> start() async {
     try {
-      await _inner.start();
+      // .timeout's onTimeout throws instead of completing so a hang is
+      // funneled into the exact same catch/log/isAvailable=false path as a
+      // thrown failure below — one failure path for both cases.
+      await _inner.start().timeout(
+        startTimeout,
+        onTimeout: () {
+          throw TimeoutException(
+            'Transport.start() did not complete within $startTimeout',
+          );
+        },
+      );
       _available = true;
     } catch (e, st) {
       _available = false;
@@ -291,10 +343,13 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
   await contactStore.init();
   await forwardQueue.init();
 
-  // Wrapped so BleTransport.start() throwing (Bluetooth off, permission
-  // denied) can't propagate out of router.start() and fail this whole
-  // FutureProvider — see _ResilientTransport's doc.
-  final transport = _ResilientTransport(ref.watch(transportProvider));
+  // Wrapped so BleTransport.start() throwing OR hanging (Bluetooth off,
+  // permission denied) can't propagate out of router.start() and fail (or
+  // stall) this whole FutureProvider — see _ResilientTransport's doc.
+  final transport = _ResilientTransport(
+    ref.watch(transportProvider),
+    startTimeout: ref.watch(startTimeoutProvider),
+  );
   final router = MeshRouter(
     identity: identity,
     transport: transport,
