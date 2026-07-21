@@ -5,6 +5,7 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 import '../../app/providers.dart';
 import '../../data/drift_contact_store.dart';
 import '../../services/contact_verification.dart';
+import 'fingerprint_format.dart';
 
 /// "Scan to verify": points the camera at another device's "My code" QR,
 /// parses+verifies it (spec §5), and shows the result.
@@ -54,8 +55,17 @@ class _ScanVerifyScreenState extends ConsumerState<ScanVerifyScreen> {
   VerificationResult? _result;
   bool _busy = false;
 
+  /// Set only for a [VerificationOutcome.unknownContact] result, while the
+  /// user is being asked to confirm the scanned display name + fingerprint.
+  /// Nothing has been written to the contact store yet -- see
+  /// [contact_verification.confirmAddVerified] -- so as long as this is
+  /// non-null, scanning is paused (further codes are ignored) until the
+  /// user taps "Add & verify" or "Cancel".
+  VerificationResult? _pendingUnknown;
+  DriftContactStore? _pendingStore;
+
   Future<void> _handleCode(String code) async {
-    if (_busy) return;
+    if (_busy || _pendingUnknown != null) return;
     setState(() => _busy = true);
     try {
       // Read via contactStoreProvider (not chatSystemProvider directly) so
@@ -72,10 +82,21 @@ class _ScanVerifyScreenState extends ConsumerState<ScanVerifyScreen> {
         result = const VerificationResult(VerificationOutcome.malformed);
       }
       if (!mounted) return;
-      setState(() {
-        _result = result;
-        _busy = false;
-      });
+      if (result.outcome == VerificationOutcome.unknownContact) {
+        // Deliberately NOT shown as a final result yet -- verifyScannedCode
+        // withheld the write; only an explicit "Add & verify" tap commits
+        // it (see _confirmAddVerified).
+        setState(() {
+          _pendingUnknown = result;
+          _pendingStore = store is DriftContactStore ? store : null;
+          _busy = false;
+        });
+      } else {
+        setState(() {
+          _result = result;
+          _busy = false;
+        });
+      }
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -83,6 +104,28 @@ class _ScanVerifyScreenState extends ConsumerState<ScanVerifyScreen> {
         _busy = false;
       });
     }
+  }
+
+  Future<void> _confirmAddVerified() async {
+    final pending = _pendingUnknown;
+    final store = _pendingStore;
+    if (pending?.payload == null || store == null) return;
+    setState(() => _busy = true);
+    await confirmAddVerified(pending!.payload!, writable: store);
+    if (!mounted) return;
+    setState(() {
+      _result = pending;
+      _pendingUnknown = null;
+      _pendingStore = null;
+      _busy = false;
+    });
+  }
+
+  void _cancelPendingUnknown() {
+    setState(() {
+      _pendingUnknown = null;
+      _pendingStore = null;
+    });
   }
 
   @override
@@ -94,7 +137,81 @@ class _ScanVerifyScreenState extends ConsumerState<ScanVerifyScreen> {
         children: [
           Expanded(child: widget.scannerBuilder(_handleCode)),
           if (_busy) const LinearProgressIndicator(key: Key('scan-busy-indicator')),
+          if (_pendingUnknown != null)
+            UnknownContactConfirmation(
+              result: _pendingUnknown!,
+              onAddAndVerify: _confirmAddVerified,
+              onCancel: _cancelPendingUnknown,
+            ),
           if (_result != null) VerificationResultBanner(result: _result!),
+        ],
+      ),
+    );
+  }
+}
+
+/// Shown instead of [VerificationResultBanner] while a
+/// [VerificationOutcome.unknownContact] scan is awaiting the user's explicit
+/// confirmation -- nothing has been added or verified yet. This is the
+/// actual security control: a scanned QR can claim any display name, so the
+/// user must see that name (and the fingerprint it's tied to) and knowingly
+/// choose "Add & verify" before it becomes a trusted contact.
+class UnknownContactConfirmation extends StatelessWidget {
+  const UnknownContactConfirmation({
+    super.key,
+    required this.result,
+    required this.onAddAndVerify,
+    required this.onCancel,
+  });
+
+  final VerificationResult result;
+  final VoidCallback onAddAndVerify;
+  final VoidCallback onCancel;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final name = result.displayName ?? 'this contact';
+    final fingerprint = result.contactId == null
+        ? ''
+        : groupedFingerprint(result.contactId!.hex);
+
+    return Container(
+      key: const Key('unknown-contact-confirmation'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      color: colorScheme.surfaceContainerHighest,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            "This is a new contact: $name.",
+            key: const Key('unknown-contact-name'),
+            style: Theme.of(context).textTheme.titleMedium,
+          ),
+          const SizedBox(height: 4),
+          Text(
+            fingerprint,
+            key: const Key('unknown-contact-fingerprint'),
+            style: Theme.of(context).textTheme.bodyMedium,
+          ),
+          const SizedBox(height: 12),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton(
+                key: const Key('unknown-contact-cancel'),
+                onPressed: onCancel,
+                child: const Text('Cancel'),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                key: const Key('unknown-contact-confirm'),
+                onPressed: onAddAndVerify,
+                child: const Text('Add & verify'),
+              ),
+            ],
+          ),
         ],
       ),
     );

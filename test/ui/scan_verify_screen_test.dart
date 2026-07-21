@@ -4,6 +4,7 @@ import 'package:bluetooth_chat/core/protocol/announce_payload.dart';
 import 'package:bluetooth_chat/data/app_database.dart' hide Contact;
 import 'package:bluetooth_chat/data/drift_contact_store.dart';
 import 'package:bluetooth_chat/services/contact_verification.dart';
+import 'package:bluetooth_chat/ui/contacts/fingerprint_format.dart';
 import 'package:bluetooth_chat/ui/contacts/scan_verify_screen.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
@@ -118,22 +119,143 @@ void main() {
   );
 
   testWidgets(
-    'a fake scanned code for a brand-new contact shows the added+verified '
-    'message',
+    'a fake scanned code for a brand-new contact asks for confirmation '
+    'with its name + fingerprint, and does not touch the store yet',
     (tester) async {
+      final db = AppDatabase(NativeDatabase.memory());
+      addTearDown(db.close);
+      final store = DriftContactStore(db);
+      await store.init();
+
       final stranger = await Identity.generate(displayName: 'Stranger');
+      final strangerId = await stranger.deviceId;
       final code = await myCodeFor(stranger);
 
-      await pumpScreen(
-        tester,
-        scannerBuilder: buttonScanner(code.base64Payload),
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            contactStoreProvider.overrideWith((ref) async => store),
+          ],
+          child: MaterialApp(
+            home: ScanVerifyScreen(
+              scannerBuilder: buttonScanner(code.base64Payload),
+            ),
+          ),
+        ),
       );
+      await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(const Key('fake-scan-button')));
       await tester.pumpAndSettle();
 
+      expect(
+        find.byKey(const Key('unknown-contact-confirmation')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Stranger'), findsOneWidget);
+      expect(
+        find.text(groupedFingerprint(strangerId.hex)),
+        findsOneWidget,
+      );
+      // No banner yet, and nothing written to the store -- confirmation is
+      // still pending.
+      expect(find.byKey(const Key('verification-result-banner')), findsNothing);
+      expect(store.byId(strangerId), isNull);
+    },
+  );
+
+  testWidgets(
+    'tapping "Add & verify" on the confirmation commits the add and shows '
+    'the added+verified message',
+    (tester) async {
+      final db = AppDatabase(NativeDatabase.memory());
+      addTearDown(db.close);
+      final store = DriftContactStore(db);
+      await store.init();
+
+      final stranger = await Identity.generate(displayName: 'Stranger');
+      final strangerId = await stranger.deviceId;
+      final code = await myCodeFor(stranger);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            contactStoreProvider.overrideWith((ref) async => store),
+          ],
+          child: MaterialApp(
+            home: ScanVerifyScreen(
+              scannerBuilder: buttonScanner(code.base64Payload),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('fake-scan-button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('unknown-contact-confirm')));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const Key('unknown-contact-confirmation')),
+        findsNothing,
+      );
       expect(find.byKey(const Key('verification-result-banner')), findsOneWidget);
       expect(find.textContaining('Added and verified'), findsOneWidget);
+
+      final added = store.byId(strangerId);
+      expect(added, isNotNull);
+      expect(added!.displayName, 'Stranger');
+      // `watchVerification` is a drift stream backed by a real Timer, which
+      // is frozen under `flutter_test` unless pumped -- read it in a real
+      // async zone (`runAsync`) so its first emission actually arrives.
+      final verification = await tester.runAsync(
+        () => store.watchVerification(strangerId).first,
+      );
+      expect(verification!.verified, isTrue);
+    },
+  );
+
+  testWidgets(
+    'tapping "Cancel" on the confirmation discards it -- nothing is added',
+    (tester) async {
+      final db = AppDatabase(NativeDatabase.memory());
+      addTearDown(db.close);
+      final store = DriftContactStore(db);
+      await store.init();
+
+      final stranger = await Identity.generate(displayName: 'Stranger');
+      final strangerId = await stranger.deviceId;
+      final code = await myCodeFor(stranger);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            contactStoreProvider.overrideWith((ref) async => store),
+          ],
+          child: MaterialApp(
+            home: ScanVerifyScreen(
+              scannerBuilder: buttonScanner(code.base64Payload),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('fake-scan-button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('unknown-contact-cancel')));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const Key('unknown-contact-confirmation')),
+        findsNothing,
+      );
+      expect(find.byKey(const Key('verification-result-banner')), findsNothing);
+      expect(store.byId(strangerId), isNull);
     },
   );
 }

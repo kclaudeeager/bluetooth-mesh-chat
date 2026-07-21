@@ -68,11 +68,32 @@ class _MyCodeContent extends StatelessWidget {
         return Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            QrImageView(
-              key: const Key('my-code-qr'),
-              data: code.base64Payload,
-              size: 220,
-              backgroundColor: Colors.transparent,
+            // QR codes need dark modules on a light background to scan
+            // reliably; the app's own theme (light OR dark) must not
+            // affect that. So this is rendered on a FIXED opaque white
+            // card with explicitly dark modules, regardless of which
+            // Material theme is active -- the one intentional exception
+            // to "no hardcoded colors" in this screen.
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: QrImageView(
+                key: const Key('my-code-qr'),
+                data: code.base64Payload,
+                size: 220,
+                backgroundColor: Colors.white,
+                eyeStyle: const QrEyeStyle(
+                  eyeShape: QrEyeShape.square,
+                  color: Colors.black,
+                ),
+                dataModuleStyle: const QrDataModuleStyle(
+                  dataModuleShape: QrDataModuleShape.square,
+                  color: Colors.black,
+                ),
+              ),
             ),
             const SizedBox(height: 16),
             Text(

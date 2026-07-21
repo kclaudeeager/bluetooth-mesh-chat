@@ -78,11 +78,14 @@ void main() {
   });
 
   group('unknownContact', () {
-    test('a brand-new self-consistent code is added and marked verified',
-        () async {
+    test(
+        'a brand-new self-consistent code is classified unknownContact but '
+        'NOT added or verified -- that write is withheld pending user '
+        'confirmation', () async {
       final alice = await Identity.generate(displayName: 'Alice');
       final aliceId = await alice.deviceId;
-      final code = base64Encode((await _payloadFor(alice)).encode());
+      final payload = await _payloadFor(alice);
+      final code = base64Encode(payload.encode());
 
       final result = await verifyScannedCode(
         code,
@@ -93,15 +96,45 @@ void main() {
       expect(result.outcome, VerificationOutcome.unknownContact);
       expect(result.contactId, aliceId);
       expect(result.displayName, 'Alice');
+      // Carries the decoded payload so the UI can complete the add once the
+      // user confirms it.
+      expect(result.payload, isNotNull);
+      expect(result.payload!.ed25519PublicKey, payload.ed25519PublicKey);
 
-      // Added to the store, from the scanned payload...
+      // NOT added to the store...
+      expect(store.byId(aliceId), isNull);
+
+      // ... and NOT marked verified -- there is no contact to even carry a
+      // verification flag yet. A scanned QR could claim any display name;
+      // silently trusting it here would let an attacker's chosen name
+      // become "Verified" with no human confirmation at all.
+      final verification = await store.watchVerification(aliceId).first;
+      expect(verification, isNull);
+    });
+
+    test(
+        'confirmAddVerified commits the withheld write: the contact now '
+        'exists and is verified', () async {
+      final alice = await Identity.generate(displayName: 'Alice');
+      final aliceId = await alice.deviceId;
+      final payload = await _payloadFor(alice);
+      final code = base64Encode(payload.encode());
+
+      final result = await verifyScannedCode(
+        code,
+        contacts: store,
+        writable: store,
+      );
+      expect(result.outcome, VerificationOutcome.unknownContact);
+      expect(store.byId(aliceId), isNull);
+
+      await confirmAddVerified(result.payload!, writable: store);
+
       final added = store.byId(aliceId);
       expect(added, isNotNull);
       expect(added!.displayName, 'Alice');
       expect(added.ed25519PublicKey, await alice.ed25519PublicBytes);
 
-      // ... and marked verified: an in-person QR scan of a brand-new
-      // contact IS the verification event.
       final verification = await store.watchVerification(aliceId).first;
       expect(verification!.verified, isTrue);
     });

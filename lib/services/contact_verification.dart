@@ -24,10 +24,14 @@ enum VerificationOutcome {
 
   /// The scanned code is self-consistent, but no contact with this
   /// fingerprint was known yet. An in-person QR exchange is the highest
-  /// trust channel this app has -- there is no prior key to compare
-  /// against, and the scan itself IS the verification event -- so the
-  /// contact is added (from the payload embedded in the code) and marked
-  /// verified immediately.
+  /// trust channel this app has, so a brand-new contact scanned this way
+  /// is EXPECTED to end up added and verified -- but not silently: nothing
+  /// is written to the contact store yet. [VerificationResult.payload]
+  /// carries everything needed to complete the add, and the UI must ask
+  /// the user to confirm the scanned display name + fingerprint before
+  /// calling [confirmAddVerified] to actually write it (a scanned QR can
+  /// claim any display name, so a human eyeballing it first is the actual
+  /// security control here, not the scan itself).
   unknownContact,
 
   /// The code could not be read at all: invalid base64, an
@@ -47,7 +51,20 @@ class VerificationResult {
   /// The scanned contact's display name, when the code could be read at all.
   final String? displayName;
 
-  const VerificationResult(this.outcome, {this.contactId, this.displayName});
+  /// The decoded payload, present ONLY for [VerificationOutcome.unknownContact]
+  /// -- everything [confirmAddVerified] needs to commit the add+verify once
+  /// the user has confirmed it. `null` for every other outcome (there is
+  /// nothing left to write: [VerificationOutcome.verified] already wrote the
+  /// verified flag for an existing contact, and [VerificationOutcome.keyMismatch]
+  /// / [VerificationOutcome.malformed] must not write anything at all).
+  final AnnouncePayload? payload;
+
+  const VerificationResult(
+    this.outcome, {
+    this.contactId,
+    this.displayName,
+    this.payload,
+  });
 }
 
 /// Parses+verifies a scanned QR code's raw string value against known
@@ -61,10 +78,17 @@ class VerificationResult {
 /// interface, so this function works against any implementation (including
 /// [InMemoryContactStore] in tests). [writable] is the concrete
 /// [DriftContactStore] needed for the additive [DriftContactStore.setVerified]
-/// write (not part of the [ContactStore] interface) and, for a brand-new
-/// contact, [ContactStore.upsertFromAnnounce]. In production both parameters
-/// are the same underlying store; tests may pass different instances to
-/// isolate the read path from the write path.
+/// write (not part of the [ContactStore] interface) for an already-known
+/// contact. In production both parameters are the same underlying store;
+/// tests may pass different instances to isolate the read path from the
+/// write path.
+///
+/// Importantly, this function NEVER writes a brand-new contact to the store
+/// itself -- see [VerificationOutcome.unknownContact] and
+/// [confirmAddVerified]. Anyone can generate a QR claiming any display name,
+/// so silently trusting an unknown scan would let an attacker's chosen name
+/// become a "Verified" contact with no human in the loop; the write is
+/// deliberately left to an explicit, user-confirmed follow-up call.
 ///
 /// This is a pure, camera-free function -- exactly what's unit-tested here,
 /// and what the UI's "Scan to verify" screen calls with the string a real
@@ -98,12 +122,15 @@ Future<VerificationResult> verifyScannedCode(
 
   final existing = contacts.byId(scannedId);
   if (existing == null) {
-    writable.upsertFromAnnounce(scannedId, payload);
-    await writable.setVerified(scannedId, true);
+    // Deliberately no write here -- see [VerificationOutcome.unknownContact]
+    // and [confirmAddVerified]. The UI must show the user this exact
+    // display name + fingerprint and get an explicit "Add & verify" before
+    // anything is committed.
     return VerificationResult(
       VerificationOutcome.unknownContact,
       contactId: scannedId,
       displayName: payload.displayName,
+      payload: payload,
     );
   }
 
@@ -123,6 +150,24 @@ Future<VerificationResult> verifyScannedCode(
     contactId: scannedId,
     displayName: existing.displayName,
   );
+}
+
+/// Commits the write that [verifyScannedCode]'s [VerificationOutcome.unknownContact]
+/// deliberately withheld: adds [payload] as a new contact (from its embedded
+/// keys + display name) and immediately marks it verified.
+///
+/// Call this ONLY after the user has been shown the scanned display name +
+/// fingerprint and explicitly confirmed adding it (e.g. tapped "Add &
+/// verify" in the "Scan to verify" screen) -- never automatically off the
+/// back of a scan alone, since a QR code can claim any display name it
+/// likes.
+Future<void> confirmAddVerified(
+  AnnouncePayload payload, {
+  required DriftContactStore writable,
+}) async {
+  final id = await deviceIdForPublicKey(payload.ed25519PublicKey);
+  writable.upsertFromAnnounce(id, payload);
+  await writable.setVerified(id, true);
 }
 
 bool _publicKeyEquals(Uint8List a, Uint8List b) {
