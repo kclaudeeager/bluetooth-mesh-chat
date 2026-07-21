@@ -26,9 +26,12 @@ class InMemoryNetwork {
 
   void _deliver(String from, String to, Uint8List frame) {
     final target = _nodes[to];
-    if (target == null || !target._peers.contains(from)) return;
-    scheduleMicrotask(
-        () => target._inbound.add(InboundFrame(from, frame)));
+    if (target == null) return;
+    scheduleMicrotask(() {
+      if (target._peers.contains(from)) {
+        target._inbound.add(InboundFrame(from, frame));
+      }
+    });
   }
 }
 
@@ -79,7 +82,9 @@ class InMemoryTransport implements Transport {
   @override
   Future<void> stop() async {
     for (final p in List.of(_peers)) {
-      _disconnect(p);
+      _net.unlink(name, p); // symmetric: notifies BOTH sides
     }
+    await _events.close();
+    await _inbound.close();
   }
 }
