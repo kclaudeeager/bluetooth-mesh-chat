@@ -1,0 +1,284 @@
+import 'package:bluetooth_chat/app/providers.dart';
+import 'package:bluetooth_chat/core/identity/device_id.dart';
+import 'package:bluetooth_chat/core/identity/identity.dart';
+import 'package:bluetooth_chat/core/mesh/contact_store.dart';
+import 'package:bluetooth_chat/core/mesh/mesh_router.dart';
+import 'package:bluetooth_chat/data/app_database.dart' hide Contact;
+import 'package:bluetooth_chat/data/message_repository.dart';
+import 'package:bluetooth_chat/services/chat_service.dart';
+import 'package:bluetooth_chat/ui/chat/chat_screen.dart';
+import 'package:bluetooth_chat/app/null_transport.dart';
+import 'package:drift/drift.dart' show driftRuntimeOptions;
+import 'package:drift/native.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'test_harness.dart';
+
+/// A [ChatService] "spy": overrides only the two send methods to record
+/// what they were called with, without touching the real
+/// router/crypto/persistence path. The base-class dependencies
+/// (identity/router/contacts/messages) are real-but-inert objects (an
+/// un-started `MeshRouter` over `NullTransport`, an in-memory
+/// `MessageRepository`) that this spy's overrides never actually invoke.
+class _SpyChatService extends ChatService {
+  _SpyChatService({
+    required super.identity,
+    required super.router,
+    required super.contacts,
+    required super.messages,
+  });
+
+  DeviceId? lastDmTo;
+  String? lastDmText;
+  String? lastNearbyText;
+  int sendDmCallCount = 0;
+  int sendNearbyCallCount = 0;
+
+  @override
+  Future<void> sendDm(DeviceId to, String text) async {
+    sendDmCallCount++;
+    lastDmTo = to;
+    lastDmText = text;
+  }
+
+  @override
+  Future<void> sendNearby(String text) async {
+    sendNearbyCallCount++;
+    lastNearbyText = text;
+  }
+}
+
+Future<_SpyChatService> _buildSpy() async {
+  final identity = await Identity.generate(displayName: 'Me');
+  final contacts = InMemoryContactStore();
+  final router = MeshRouter(
+    identity: identity,
+    transport: NullTransport(),
+    contacts: contacts,
+  );
+  final messages = MessageRepository(AppDatabase(NativeDatabase.memory()));
+  return _SpyChatService(
+    identity: identity,
+    router: router,
+    contacts: contacts,
+    messages: messages,
+  );
+}
+
+void main() {
+  setUpAll(() {
+    // This file's spy ChatService and testOverrides() each construct their
+    // own independent in-memory AppDatabase (by design -- the spy's is
+    // never actually queried), so silence drift's "opened twice" heuristic
+    // warning (same rationale as test/app/providers_test.dart).
+    driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
+  });
+
+  final myId = DeviceId.fromHex('a1' * 8);
+  final peerId = DeviceId.fromHex('b2' * 8);
+  final conversationId = MessageRepository.dmConversationId(peerId);
+
+  testWidgets(
+    'renders MY messages right-aligned with the status-matching delivery '
+    "tick, and others' messages left-aligned with no tick",
+    (tester) async {
+      final messages = [
+        Message(
+          id: 'm-theirs',
+          conversationId: conversationId,
+          senderId: peerId.hex,
+          kind: 'text',
+          body: 'Hi from Bob',
+          status: 'received',
+          createdAt: 1000,
+        ),
+        Message(
+          id: 'm-sending',
+          conversationId: conversationId,
+          senderId: myId.hex,
+          kind: 'text',
+          body: 'sending msg',
+          status: 'sending',
+          createdAt: 1001,
+        ),
+        Message(
+          id: 'm-sent',
+          conversationId: conversationId,
+          senderId: myId.hex,
+          kind: 'text',
+          body: 'sent msg',
+          status: 'sent',
+          createdAt: 1002,
+        ),
+        Message(
+          id: 'm-delivered',
+          conversationId: conversationId,
+          senderId: myId.hex,
+          kind: 'text',
+          body: 'delivered msg',
+          status: 'delivered',
+          createdAt: 1003,
+        ),
+        Message(
+          id: 'm-failed',
+          conversationId: conversationId,
+          senderId: myId.hex,
+          kind: 'text',
+          body: 'failed msg',
+          status: 'failed',
+          createdAt: 1004,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationMessagesProvider(
+              conversationId,
+            ).overrideWith((ref) => Stream.value(messages)),
+            myDeviceIdProvider.overrideWith((ref) async => myId),
+          ],
+          child: MaterialApp(
+            home: ChatScreen(
+              conversationId: conversationId,
+              title: 'Bob',
+              peerId: peerId,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Every status-specific tick appears exactly once (each fixture
+      // message above has a distinct status), proving MY messages carry
+      // the correct tick for their status.
+      expect(find.byKey(const Key('delivery-tick-sending')), findsOneWidget);
+      expect(find.byKey(const Key('delivery-tick-sent')), findsOneWidget);
+      expect(find.byKey(const Key('delivery-tick-delivered')), findsOneWidget);
+      expect(find.byKey(const Key('delivery-tick-failed')), findsOneWidget);
+
+      // The incoming ('received') message shows no tick at all.
+      final screenWidth = tester.getSize(find.byType(MaterialApp)).width;
+      final theirsBubble = find.byKey(const Key('message-bubble-m-theirs'));
+      final mineBubble = find.byKey(const Key('message-bubble-m-delivered'));
+      expect(theirsBubble, findsOneWidget);
+      expect(mineBubble, findsOneWidget);
+
+      // Geometric alignment check: MY bubble sits in the right half of the
+      // screen, theirs in the left half.
+      final theirsLeft = tester.getTopLeft(theirsBubble).dx;
+      final mineLeft = tester.getTopLeft(mineBubble).dx;
+      expect(theirsLeft, lessThan(screenWidth / 2));
+      expect(mineLeft, greaterThan(screenWidth / 2));
+    },
+  );
+
+  testWidgets(
+    'typing and sending in a DM calls chatService.sendDm with the peer and '
+    'typed text, then clears the input',
+    (tester) async {
+      final spy = await _buildSpy();
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationMessagesProvider(
+              conversationId,
+            ).overrideWith((ref) => Stream.value(const <Message>[])),
+            myDeviceIdProvider.overrideWith((ref) async => myId),
+            chatServiceProvider.overrideWith((ref) async => spy),
+          ],
+          child: MaterialApp(
+            home: ChatScreen(
+              conversationId: conversationId,
+              title: 'Bob',
+              peerId: peerId,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('chat-input-field')),
+        'hello there',
+      );
+      await tester.tap(find.byKey(const Key('chat-send-button')));
+      await tester.pumpAndSettle();
+
+      expect(spy.sendDmCallCount, 1);
+      expect(spy.lastDmTo, peerId);
+      expect(spy.lastDmText, 'hello there');
+      expect(spy.sendNearbyCallCount, 0);
+
+      final field = tester.widget<TextField>(
+        find.byKey(const Key('chat-input-field')),
+      );
+      expect(field.controller!.text, isEmpty);
+    },
+  );
+
+  testWidgets('typing and sending in the Nearby channel (no peerId) calls '
+      'chatService.sendNearby with the typed text', (tester) async {
+    final spy = await _buildSpy();
+    const nearbyId = MessageRepository.nearbyConversationId;
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ...testOverrides(),
+          conversationMessagesProvider(
+            nearbyId,
+          ).overrideWith((ref) => Stream.value(const <Message>[])),
+          myDeviceIdProvider.overrideWith((ref) async => myId),
+          chatServiceProvider.overrideWith((ref) async => spy),
+        ],
+        child: const MaterialApp(
+          home: ChatScreen(conversationId: nearbyId, title: 'Nearby'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.byKey(const Key('chat-input-field')),
+      'yo everyone',
+    );
+    await tester.tap(find.byKey(const Key('chat-send-button')));
+    await tester.pumpAndSettle();
+
+    expect(spy.sendNearbyCallCount, 1);
+    expect(spy.lastNearbyText, 'yo everyone');
+    expect(spy.sendDmCallCount, 0);
+  });
+
+  testWidgets('shows an empty state when there are no messages yet', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ...testOverrides(),
+          conversationMessagesProvider(
+            conversationId,
+          ).overrideWith((ref) => Stream.value(const <Message>[])),
+          myDeviceIdProvider.overrideWith((ref) async => myId),
+        ],
+        child: MaterialApp(
+          home: ChatScreen(
+            conversationId: conversationId,
+            title: 'Bob',
+            peerId: peerId,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('chat-empty-state')), findsOneWidget);
+  });
+}

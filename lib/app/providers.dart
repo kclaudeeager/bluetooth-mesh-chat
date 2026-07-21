@@ -32,12 +32,13 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+import '../core/identity/device_id.dart';
 import '../core/identity/identity.dart';
 import '../core/mesh/contact_store.dart';
 import '../core/mesh/forward_queue.dart';
 import '../core/mesh/mesh_router.dart';
 import '../core/transport/transport.dart';
-import '../data/app_database.dart';
+import '../data/app_database.dart' hide Contact;
 import '../data/drift_contact_store.dart';
 import '../data/drift_forward_queue.dart';
 import '../data/message_repository.dart';
@@ -107,14 +108,11 @@ final identityStoreProvider = Provider<IdentityStore>((ref) {
 /// `switch`/pattern match on `AsyncValue`) and show a recovery screen —
 /// this file only documents where the error surfaces; it does not attempt
 /// any recovery itself.
-final identityProvider = FutureProvider<Identity>(
-  (ref) {
-    return ref.watch(identityStoreProvider).loadOrCreate(
-          defaultDisplayName: () => 'New Device',
-        );
-  },
-  retry: _noRetry,
-);
+final identityProvider = FutureProvider<Identity>((ref) {
+  return ref
+      .watch(identityStoreProvider)
+      .loadOrCreate(defaultDisplayName: () => 'New Device');
+}, retry: _noRetry);
 
 /// Whether this device has completed onboarding (display-name confirmation
 /// + the BLE permission walkthrough) — see [IdentityStore.isOnboarded] for
@@ -261,8 +259,7 @@ final forwardQueueProvider = FutureProvider<ForwardQueue>(
 /// Convenience projection of [chatSystemProvider] for UI code that only
 /// needs the message repository.
 final messageRepositoryProvider = FutureProvider<MessageRepository>(
-  (ref) async =>
-      (await ref.watch(chatSystemProvider.future)).messageRepository,
+  (ref) async => (await ref.watch(chatSystemProvider.future)).messageRepository,
   retry: _noRetry,
 );
 
@@ -285,22 +282,77 @@ final chatServiceProvider = FutureProvider<ChatService>(
 /// should keep a listener alive first (e.g. `container.listen(provider, (_,
 /// _) {})`) before awaiting `.future` — see `test/app/providers_test.dart`'s
 /// `_readStream` helper.
-final conversationsProvider = StreamProvider<List<Conversation>>(
-  (ref) async* {
-    final system = await ref.watch(chatSystemProvider.future);
-    yield* system.messageRepository.watchConversations();
-  },
-  retry: _noRetry,
-);
+final conversationsProvider = StreamProvider<List<Conversation>>((ref) async* {
+  final system = await ref.watch(chatSystemProvider.future);
+  yield* system.messageRepository.watchConversations();
+}, retry: _noRetry);
 
 /// Reactive stream of every message in one conversation, oldest first (see
 /// `MessageRepository.watchConversation`). Waits for [chatSystemProvider]
 /// to finish composing before subscribing.
 final conversationMessagesProvider =
-    StreamProvider.family<List<Message>, String>(
-  (ref, conversationId) async* {
-    final system = await ref.watch(chatSystemProvider.future);
-    yield* system.messageRepository.watchConversation(conversationId);
-  },
+    StreamProvider.family<List<Message>, String>((ref, conversationId) async* {
+      final system = await ref.watch(chatSystemProvider.future);
+      yield* system.messageRepository.watchConversation(conversationId);
+    }, retry: _noRetry);
+
+/// This device's [DeviceId], derived once from [identityProvider].
+///
+/// UI code (Phase 2b) frequently needs to compare a persisted `Message`'s
+/// `senderId` (hex) against "is this mine" (e.g. to align a chat bubble
+/// right vs. left, or to only show a delivery tick on outgoing messages).
+/// `Identity.deviceId` re-derives its SHA-256 hash on every access (it's a
+/// plain getter, not cached) -- watching it directly from a widget's
+/// `build` would recompute that hash, and re-resolve a fresh `Future`, on
+/// every rebuild. `FutureProvider` caches its resolved value instead, so
+/// this resolves the hash exactly once per identity and every watcher
+/// after that reads the same cached [DeviceId].
+final myDeviceIdProvider = FutureProvider<DeviceId>(
+  (ref) async => (await ref.watch(identityProvider.future)).deviceId,
   retry: _noRetry,
 );
+
+/// A snapshot of the Nearby tab's data: every contact this device has ever
+/// learned of ([ContactStore.all]), plus which of those contacts currently
+/// sit on the other end of a live direct mesh link (the hex [DeviceId]s in
+/// [MeshRouter.directPeers]'s values).
+class NearbyState {
+  final List<Contact> contacts;
+  final Set<String> reachableContactIds;
+
+  const NearbyState({
+    required this.contacts,
+    required this.reachableContactIds,
+  });
+}
+
+/// Reactive view of the Nearby tab's data (see [NearbyState]) -- additive:
+/// neither the Phase 1/2 graph nor `lib/core` exposes a reactive "peer set
+/// changed" stream to watch directly. `MeshRouter.directPeers` is a plain
+/// synchronous getter and `ContactStore.all` is a plain synchronous list;
+/// neither notifies on change. The one reactive signal the graph does
+/// expose for "the physical link set changed" is `Transport.peerEvents` (a
+/// peer connected or disconnected), so this provider re-samples both
+/// `directPeers` and `contactsView.all` once immediately and again every
+/// time `peerEvents` fires -- without adding any new reactive primitive to
+/// `lib/core` itself.
+///
+/// This does not catch every possible moment `directPeers` changes (e.g. an
+/// ANNOUNCE round-trip completing well after its `peerEvents` connect, with
+/// no further transport event to trigger a re-sample), so the Nearby tab's
+/// "reachable" indicator is best-effort/eventually-consistent, not a hard
+/// real-time guarantee -- acceptable for a presence indicator.
+final nearbyStateProvider = StreamProvider<NearbyState>((ref) async* {
+  final system = await ref.watch(chatSystemProvider.future);
+  final transport = ref.watch(transportProvider);
+
+  NearbyState snapshot() => NearbyState(
+    contacts: system.contactStore.all,
+    reachableContactIds: system.router.directPeers.values
+        .map((d) => d.hex)
+        .toSet(),
+  );
+
+  yield snapshot();
+  yield* transport.peerEvents.map((_) => snapshot());
+}, retry: _noRetry);

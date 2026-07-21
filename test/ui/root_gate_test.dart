@@ -17,48 +17,40 @@ import 'test_harness.dart';
 const _identityKey = 'identity.v1';
 
 void main() {
-  testWidgets(
-    'identity loading shows a splash screen',
-    (tester) async {
-      // A FutureProvider override that never completes keeps
-      // identityProvider in its initial AsyncLoading state indefinitely.
-      final neverCompletes = Completer<Identity>();
-      addTearDown(() {
-        // Avoid an "unhandled exception"/leak lint if anything ever awaits
-        // this; nothing does, but complete it defensively at teardown.
-        if (!neverCompletes.isCompleted) {
-          neverCompletes.complete(
-            Identity.generate(displayName: 'unused'),
-          );
-        }
-      });
+  testWidgets('identity loading shows a splash screen', (tester) async {
+    // A FutureProvider override that never completes keeps
+    // identityProvider in its initial AsyncLoading state indefinitely.
+    final neverCompletes = Completer<Identity>();
+    addTearDown(() {
+      // Avoid an "unhandled exception"/leak lint if anything ever awaits
+      // this; nothing does, but complete it defensively at teardown.
+      if (!neverCompletes.isCompleted) {
+        neverCompletes.complete(Identity.generate(displayName: 'unused'));
+      }
+    });
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            ...testOverrides(),
-            identityProvider.overrideWith((ref) => neverCompletes.future),
-          ],
-          child: const App(),
-        ),
-      );
-      await tester.pump();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ...testOverrides(),
+          identityProvider.overrideWith((ref) => neverCompletes.future),
+        ],
+        child: const App(),
+      ),
+    );
+    await tester.pump();
 
-      expect(find.byKey(const Key('splash-screen')), findsOneWidget);
-      expect(find.byKey(const Key('onboarding-name-field')), findsNothing);
-      expect(find.byKey(const Key('home-screen')), findsNothing);
-    },
-  );
+    expect(find.byKey(const Key('splash-screen')), findsOneWidget);
+    expect(find.byKey(const Key('onboarding-name-field')), findsNothing);
+    expect(find.byKey(const Key('home-screen')), findsNothing);
+  });
 
   testWidgets(
     'a corrupted identity blob shows the recovery screen, and tapping '
     'Reset identity clears storage and regenerates a fresh identity',
     (tester) async {
       final storage = FakeSecureStorage();
-      await storage.write(
-        key: _identityKey,
-        value: 'not valid json at all',
-      );
+      await storage.write(key: _identityKey, value: 'not valid json at all');
 
       await tester.pumpWidget(
         ProviderScope(
@@ -68,23 +60,15 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(
-        find.byKey(const Key('identity-recovery-screen')),
-        findsOneWidget,
-      );
+      expect(find.byKey(const Key('identity-recovery-screen')), findsOneWidget);
       expect(find.textContaining('re-verify'), findsOneWidget);
 
-      await tester.tap(
-        find.byKey(const Key('identity-recovery-reset-button')),
-      );
+      await tester.tap(find.byKey(const Key('identity-recovery-reset-button')));
       await tester.pumpAndSettle();
 
       // The recovery screen is gone; since a freshly-regenerated identity
       // is never onboarded, RootGate now shows onboarding.
-      expect(
-        find.byKey(const Key('identity-recovery-screen')),
-        findsNothing,
-      );
+      expect(find.byKey(const Key('identity-recovery-screen')), findsNothing);
       expect(find.byKey(const Key('onboarding-name-field')), findsOneWidget);
 
       // Confirm the reset path really did clear + regenerate storage
@@ -114,33 +98,31 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byKey(const Key('generic-error-screen')), findsOneWidget);
-      expect(
-        find.byKey(const Key('identity-recovery-screen')),
-        findsNothing,
-      );
+      expect(find.byKey(const Key('identity-recovery-screen')), findsNothing);
     },
   );
 
-  testWidgets(
-    'an already-onboarded identity goes straight to HomeScreen',
-    (tester) async {
-      final storage = FakeSecureStorage();
-      final store = IdentityStore(storage);
-      await store.loadOrCreate(defaultDisplayName: () => 'Alice');
-      await store.setOnboarded();
+  testWidgets('an already-onboarded identity goes straight to HomeScreen', (
+    tester,
+  ) async {
+    final storage = FakeSecureStorage();
+    final store = IdentityStore(storage);
+    await store.loadOrCreate(defaultDisplayName: () => 'Alice');
+    await store.setOnboarded();
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: testOverrides(storage: storage),
-          child: const App(),
-        ),
-      );
-      await tester.pumpAndSettle();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: testOverrides(storage: storage),
+        child: const App(),
+      ),
+    );
+    await tester.pumpAndSettle();
 
-      expect(find.byKey(const Key('home-screen')), findsOneWidget);
-      expect(find.text('Alice'), findsOneWidget);
-      expect(find.text('No chats yet'), findsOneWidget);
-      expect(find.byKey(const Key('onboarding-name-field')), findsNothing);
-    },
-  );
+    expect(find.byKey(const Key('home-screen')), findsOneWidget);
+    expect(find.text('Alice'), findsOneWidget);
+    expect(find.text('No chats yet'), findsOneWidget);
+    expect(find.byKey(const Key('onboarding-name-field')), findsNothing);
+
+    await settleDriftWatchTeardown(tester);
+  });
 }

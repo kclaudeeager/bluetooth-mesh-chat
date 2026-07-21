@@ -59,6 +59,8 @@ void main() {
       expect(find.byKey(const Key('home-screen')), findsOneWidget);
       expect(find.text('Bob'), findsOneWidget);
       expect(find.byKey(const Key('onboarding-name-field')), findsNothing);
+
+      await settleDriftWatchTeardown(tester);
     },
   );
 
@@ -133,38 +135,37 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('home-screen')), findsOneWidget);
       expect(find.text('Carol'), findsOneWidget);
+
+      await settleDriftWatchTeardown(tester);
     },
   );
 
-  testWidgets(
-    'a permanently-denied permission shows settings-directed copy',
-    (tester) async {
-      final blePermissions = FakeBlePermissions(
-        requestResult: BlePermissionStatus.permanentlyDenied,
-      );
+  testWidgets('a permanently-denied permission shows settings-directed copy', (
+    tester,
+  ) async {
+    final blePermissions = FakeBlePermissions(
+      requestResult: BlePermissionStatus.permanentlyDenied,
+    );
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: testOverrides(blePermissions: blePermissions),
-          child: const App(),
-        ),
-      );
-      await tester.pumpAndSettle();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: testOverrides(blePermissions: blePermissions),
+        child: const App(),
+      ),
+    );
+    await tester.pumpAndSettle();
 
-      await tester.tap(
-        find.byKey(const Key('onboarding-continue-name-button')),
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(
-        find.byKey(const Key('onboarding-request-permission-button')),
-      );
-      await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('onboarding-continue-name-button')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const Key('onboarding-request-permission-button')),
+    );
+    await tester.pumpAndSettle();
 
-      expect(
-        find.byKey(const Key('onboarding-permission-status-denied')),
-        findsOneWidget,
-      );
-      expect(find.textContaining('settings'), findsOneWidget);
-    },
-  );
+    expect(
+      find.byKey(const Key('onboarding-permission-status-denied')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('settings'), findsOneWidget);
+  });
 }
