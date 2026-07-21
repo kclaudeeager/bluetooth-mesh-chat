@@ -207,4 +207,137 @@ void main() {
       expect(storage.contents[_identityKey], tamperedValue);
     },
   );
+
+  group('onboarded flag', () {
+    test(
+      'isOnboarded is false before any identity exists',
+      () async {
+        final storage = FakeSecureStorage();
+        final store = IdentityStore(storage);
+
+        expect(await store.isOnboarded(), isFalse);
+      },
+    );
+
+    test(
+      'isOnboarded is false for a freshly created identity (loadOrCreate '
+      'never sets it), and true only after setOnboarded',
+      () async {
+        final storage = FakeSecureStorage();
+        final store = IdentityStore(storage);
+
+        await store.loadOrCreate(defaultDisplayName: () => 'Alice');
+        expect(await store.isOnboarded(), isFalse);
+
+        await store.setOnboarded();
+        expect(await store.isOnboarded(), isTrue);
+      },
+    );
+
+    test(
+      'setOnboarded stores the flag inside the same single atomic blob '
+      '(still exactly one storage key) and does not disturb other fields',
+      () async {
+        final storage = FakeSecureStorage();
+        final store = IdentityStore(storage);
+
+        await store.loadOrCreate(defaultDisplayName: () => 'Alice');
+        await store.setOnboarded();
+
+        expect(storage.contents.keys, [_identityKey]);
+        final blob =
+            jsonDecode(storage.contents[_identityKey]!)
+                as Map<String, dynamic>;
+        expect(blob['onboarded'], isTrue);
+        expect(blob['displayName'], 'Alice');
+        expect(blob['ed25519Seed'], isNotNull);
+        expect(blob['x25519Seed'], isNotNull);
+      },
+    );
+
+    test(
+      'setOnboarded before any identity exists throws rather than '
+      'creating a seedless blob',
+      () async {
+        final storage = FakeSecureStorage();
+        final store = IdentityStore(storage);
+
+        await expectLater(store.setOnboarded(), throwsStateError);
+        expect(await store.exists, isFalse);
+      },
+    );
+
+    test(
+      'onboarded survives across a fresh IdentityStore instance over the '
+      'same storage (simulating a later app launch)',
+      () async {
+        final storage = FakeSecureStorage();
+        await IdentityStore(
+          storage,
+        ).loadOrCreate(defaultDisplayName: () => 'Alice');
+        await IdentityStore(storage).setOnboarded();
+
+        final reloaded = IdentityStore(storage);
+        expect(await reloaded.isOnboarded(), isTrue);
+      },
+    );
+  });
+
+  group('reset', () {
+    test(
+      'reset deletes the persisted blob, so the next loadOrCreate '
+      'generates a brand-new identity (different deviceId) and '
+      'isOnboarded goes back to false',
+      () async {
+        final storage = FakeSecureStorage();
+        final store = IdentityStore(storage);
+
+        final original = await store.loadOrCreate(
+          defaultDisplayName: () => 'Alice',
+        );
+        await store.setOnboarded();
+        expect(await store.exists, isTrue);
+        expect(await store.isOnboarded(), isTrue);
+
+        await store.reset();
+
+        expect(await store.exists, isFalse);
+        expect(await store.isOnboarded(), isFalse);
+
+        final regenerated = await store.loadOrCreate(
+          defaultDisplayName: () => 'Bob',
+        );
+        expect(regenerated.displayName, 'Bob');
+        expect(
+          await regenerated.deviceId,
+          isNot(await original.deviceId),
+        );
+      },
+    );
+
+    test(
+      'reset on a corrupted blob clears it, letting loadOrCreate recover '
+      'with a fresh identity instead of throwing forever',
+      () async {
+        final storage = FakeSecureStorage();
+        final store = IdentityStore(storage);
+
+        await store.loadOrCreate(defaultDisplayName: () => 'Alice');
+        await storage.write(key: _identityKey, value: 'corrupted {{{');
+
+        await expectLater(
+          store.loadOrCreate(defaultDisplayName: () => 'unused'),
+          throwsA(isA<IdentityCorruptedException>()),
+        );
+
+        await store.reset();
+
+        final recovered = await store.loadOrCreate(
+          defaultDisplayName: () => 'Fresh',
+        );
+        expect(recovered.displayName, 'Fresh');
+        expect(await store.isOnboarded(), isFalse);
+      },
+    );
+  });
 }

@@ -124,6 +124,85 @@ class IdentityStore {
     await _storage.write(key: _identityKey, value: jsonEncode(json));
   }
 
+  /// Whether onboarding (display-name confirmation + the BLE permission
+  /// walkthrough) has been completed on this device.
+  ///
+  /// Stored as an additive `onboarded` field inside the SAME single JSON
+  /// blob as the identity (rather than a second storage key), preserving
+  /// the class's one-key atomic-write design (see class doc) — there is
+  /// still only ever one `write` call, so there is no way for the
+  /// onboarded flag and the identity to disagree about whether an identity
+  /// exists.
+  ///
+  /// This is deliberately a separate flag rather than inferring first-launch
+  /// from the display name: [loadOrCreate] always assigns a *default*
+  /// display name on first launch (see its `defaultDisplayName` parameter),
+  /// so "has a name" can never distinguish a fresh install from a device
+  /// that finished onboarding. Blobs written before this field existed (or
+  /// a fresh blob just created by [loadOrCreate]) simply lack the key, and
+  /// this returns `false` for them — exactly the "not yet onboarded" state
+  /// first launch needs, with no migration step required.
+  ///
+  /// Returns `false` (rather than throwing) if no identity has been
+  /// persisted yet at all, since "not onboarded" is the correct answer in
+  /// that case too.
+  Future<bool> isOnboarded() async {
+    final blob = await _storage.read(key: _identityKey);
+    if (blob == null) return false;
+    try {
+      final json = jsonDecode(blob) as Map<String, dynamic>;
+      return json['onboarded'] == true;
+    } catch (_) {
+      // A corrupted blob is surfaced by loadOrCreate's AsyncError path, not
+      // here; a caller that reaches isOnboarded at all already has a
+      // healthy identity loaded, so this branch is just defensive.
+      return false;
+    }
+  }
+
+  /// Marks onboarding complete, so a later [isOnboarded] returns `true`.
+  ///
+  /// An identity must already exist (call [loadOrCreate] first); this never
+  /// creates a seedless blob.
+  Future<void> setOnboarded() async {
+    final blob = await _storage.read(key: _identityKey);
+    if (blob == null) {
+      throw StateError(
+        'IdentityStore.setOnboarded called before an identity exists; '
+        'call loadOrCreate first.',
+      );
+    }
+
+    final Map<String, dynamic> json;
+    try {
+      json = jsonDecode(blob) as Map<String, dynamic>;
+    } catch (e) {
+      throw IdentityCorruptedException(
+        'Stored identity blob could not be parsed while marking onboarding '
+        'complete: $e',
+      );
+    }
+
+    json['onboarded'] = true;
+    await _storage.write(key: _identityKey, value: jsonEncode(json));
+  }
+
+  /// Deletes the persisted identity blob entirely, so the next
+  /// [loadOrCreate] call generates and persists a brand-new identity (a new
+  /// Ed25519/X25519 key pair, hence a new `deviceId`).
+  ///
+  /// This is the identity-recovery escape hatch for a blob that
+  /// [loadOrCreate] reports as [IdentityCorruptedException] and that
+  /// cannot be decoded back into a usable identity. Callers MUST warn the
+  /// user before invoking this: it permanently discards the old identity,
+  /// which breaks trust with every existing contact (this device will look
+  /// like a stranger to them, and they must re-verify it) — see
+  /// [IdentityCorruptedException]'s doc for why that trade-off is
+  /// unavoidable once a blob is truly unreadable.
+  Future<void> reset() async {
+    await _storage.delete(key: _identityKey);
+  }
+
   Future<String> _encodeBlob(Identity identity, String displayName) async {
     final ed25519Seed = await identity.ed25519KeyPair.extractPrivateKeyBytes();
     final x25519Seed = await identity.x25519KeyPair.extractPrivateKeyBytes();

@@ -43,6 +43,7 @@ import '../data/drift_forward_queue.dart';
 import '../data/message_repository.dart';
 import '../services/chat_service.dart';
 import '../services/identity_store.dart';
+import '../services/permissions.dart';
 import 'null_transport.dart';
 
 /// Disables Riverpod's built-in automatic retry-with-backoff for every
@@ -114,6 +115,32 @@ final identityProvider = FutureProvider<Identity>(
   },
   retry: _noRetry,
 );
+
+/// Whether this device has completed onboarding (display-name confirmation
+/// + the BLE permission walkthrough) — see [IdentityStore.isOnboarded] for
+/// why this can't be inferred from the identity itself.
+///
+/// The UI (Phase 2b's `RootGate`) watches this alongside [identityProvider]
+/// to decide between the onboarding flow and the home screen. Onboarding
+/// completion calls `ref.invalidate(onboardedProvider)` after
+/// `IdentityStore.setOnboarded()` to make that transition happen; the
+/// identity-recovery flow does the same after `IdentityStore.reset()` so a
+/// freshly-regenerated identity is correctly treated as not-yet-onboarded.
+final onboardedProvider = FutureProvider<bool>(
+  (ref) => ref.watch(identityStoreProvider).isOnboarded(),
+  retry: _noRetry,
+);
+
+/// The injectable BLE runtime-permissions backend (see
+/// `lib/services/permissions.dart`).
+///
+/// The real app uses [PermissionHandlerBlePermissions] (backed by the
+/// `permission_handler` plugin). Widget tests override this with
+/// `FakeBlePermissions` so the onboarding permission step never touches the
+/// real plugin, which isn't available under `flutter test`'s host platform.
+final blePermissionsProvider = Provider<BlePermissions>((ref) {
+  return PermissionHandlerBlePermissions();
+});
 
 /// The mesh transport.
 ///
