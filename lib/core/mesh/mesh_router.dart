@@ -49,7 +49,10 @@ class MeshRouter {
     int Function()? epochClock,
     this.timestampWindow = const Duration(minutes: 15),
   })  : _contacts = contacts,
-        _dedup = dedup ?? DedupCache(),
+        // Dedup must outlast the forward queue (24h) so a stored DM, which
+        // bypasses the freshness window, still can't be replayed after
+        // delivery.
+        _dedup = dedup ?? DedupCache(expiry: const Duration(hours: 24)),
         _forwardQueue = forwardQueue ?? ForwardQueue(),
         _clock = clock ?? DateTime.now {
     _builder = PacketBuilder(identity, maxTtl: maxTtl, clock: epochClock);
@@ -87,6 +90,14 @@ class MeshRouter {
     required Uint8List payload,
     int flags = 0,
   }) async {
+    // DMs are store-and-forward-eligible: mark them so a recipient still
+    // accepts them when flushed from a queue long after they were sent (the
+    // ±freshness window would otherwise drop them). Set before signing, so a
+    // relay cannot forge it. Replay stays bounded by the dedup cache, whose
+    // expiry is >= the forward-queue expiry.
+    if (type == PacketType.message) {
+      flags |= PacketFlags.storedForward;
+    }
     final p = await _builder.build(
         type: type, recipient: recipient, payload: payload, flags: flags);
     _dedup.checkAndAdd(p.messageId); // never re-process own packet

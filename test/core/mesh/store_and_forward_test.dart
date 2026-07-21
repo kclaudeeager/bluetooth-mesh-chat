@@ -11,8 +11,7 @@ void main() {
     final net = InMemoryNetwork();
     final a = await Node.create(net, 'A', forwardQueue: ForwardQueue());
     final bQueue = ForwardQueue();
-    // ignore: unused_local_variable
-    final b = await Node.create(net, 'B', forwardQueue: bQueue);
+    await Node.create(net, 'B', forwardQueue: bQueue);
     final c = await Node.create(net, 'C', forwardQueue: ForwardQueue());
 
     // Everyone meets everyone (announces flood the line A-B-C).
@@ -64,5 +63,37 @@ void main() {
     net.link('A', 'B');
     await settle(24);
     expect(b.delivered.single.payload, [88]);
+  });
+
+  test('aged DM survives store-and-forward across the freshness window', () async {
+    final net = InMemoryNetwork();
+    final base = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    var aTime = base; // sender's clock; fresh during announce, back-dated for the DM
+    final a = await Node.create(net, 'A',
+        epochClock: () => aTime, forwardQueue: ForwardQueue());
+    final bQueue = ForwardQueue();
+    await Node.create(net, 'B', forwardQueue: bQueue);
+    final c = await Node.create(net, 'C', forwardQueue: ForwardQueue());
+
+    net.link('A', 'B');
+    net.link('B', 'C');
+    await settle(24); // A announces at `base` (fresh); B and C learn A
+
+    net.unlink('B', 'C'); // C goes offline
+    await settle();
+
+    aTime = base - 20 * 60; // A's DM will be 20 minutes old at the recipients' real clocks
+    await a.router.sendPacket(
+      type: PacketType.message,
+      recipient: await c.identity.deviceId,
+      payload: Uint8List.fromList([77]),
+    );
+    await settle();
+    expect(bQueue.totalBytes, greaterThan(0)); // B stored the aged DM (not dropped by the window)
+    expect(c.delivered, isEmpty);
+
+    net.link('B', 'C'); // C reconnects
+    await settle(24);
+    expect(c.delivered.single.payload, [77]); // delivered despite being 20 min old
   });
 }
