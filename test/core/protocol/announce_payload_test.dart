@@ -36,4 +36,31 @@ void main() {
         await payload.matchesSender(DeviceId.fromHex('0102030405060708')),
         isFalse);
   });
+
+  test('decode rejects invalid UTF-8 in the display name', () {
+    final bytes = Uint8List(66); // 64 header bytes + 2 name bytes
+    bytes[64] = 0xC3; // starts a 2-byte UTF-8 sequence
+    bytes[65] = 0x28; // invalid continuation byte -> not valid UTF-8
+    expect(() => AnnouncePayload.decode(bytes),
+        throwsA(isA<PacketFormatException>()));
+  });
+
+  test('constructor rejects non-32-byte keys', () {
+    expect(
+      () => AnnouncePayload(
+        ed25519PublicKey: Uint8List(31),
+        x25519PublicKey: Uint8List(32),
+        displayName: 'A',
+      ),
+      throwsArgumentError,
+    );
+    expect(
+      () => AnnouncePayload(
+        ed25519PublicKey: Uint8List(32),
+        x25519PublicKey: Uint8List(33),
+        displayName: 'A',
+      ),
+      throwsArgumentError,
+    );
+  });
 }
