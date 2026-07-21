@@ -112,7 +112,7 @@ Offset Size Field
 
 **Packet types:** `ANNOUNCE`, `MESSAGE` (encrypted DM), `BROADCAST` (Nearby channel, plaintext+signed), `DELIVERED` (end-to-end receipt), `FILE_OFFER`, `FILE_ACCEPT`, `FILE_CHUNK`, `FILE_ACK`, `FILE_COMPLETE`, `FILE_CANCEL`, `FRAGMENT`.
 
-**Fragmentation:** payloads larger than the link MTU are split into `FRAGMENT` packets (fragmentId, index, count) and reassembled above the transport; fragments of a message share its messageId lineage but carry their own ids for dedup.
+**Fragmentation:** handled at the link layer, below the packet codec: every frame carries a 1-byte kind prefix (whole packet │ fragment); oversized frames are split into fragments (fragmentId, index, count) and reassembled by the receiving hop before decoding. `FRAGMENT` stays reserved as a packet type but is unused.
 
 **File transfer:** `FILE_OFFER` (fileId, name, mime, size, SHA-256) → `FILE_ACCEPT` → `FILE_CHUNK`(fileId, seq, bytes) stream with periodic cumulative `FILE_ACK` → `FILE_COMPLETE` after receiver verifies SHA-256. Resume: receiver's ACK carries a received-bitmap summary so a reconnect continues where it stopped. Chunk size = `transport.mtuFor(peer)` minus overhead (BLE ≈ 400 B; RFCOMM 32 KB). Direct-link only by default; small files (< 64 KB, e.g. thumbnails) may traverse the mesh.
 
