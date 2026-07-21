@@ -253,7 +253,7 @@ class _NearbyTab extends ConsumerWidget {
                     Icons.circle,
                     size: 12,
                     color: state.reachableContactIds.contains(contact.id.hex)
-                        ? Colors.green
+                        ? Theme.of(context).colorScheme.tertiary
                         : Theme.of(context).colorScheme.outlineVariant,
                   ),
                   onTap: () => _openDm(context, ref, contact),

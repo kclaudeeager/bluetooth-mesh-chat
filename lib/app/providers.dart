@@ -333,7 +333,7 @@ class NearbyState {
 /// neither notifies on change. The one reactive signal the graph does
 /// expose for "the physical link set changed" is `Transport.peerEvents` (a
 /// peer connected or disconnected), so this provider re-samples both
-/// `directPeers` and `contactsView.all` once immediately and again every
+/// `directPeers` and `contactStore.all` once immediately and again every
 /// time `peerEvents` fires -- without adding any new reactive primitive to
 /// `lib/core` itself.
 ///

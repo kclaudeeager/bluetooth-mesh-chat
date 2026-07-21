@@ -173,4 +173,184 @@ void main() {
       expect(find.byKey(const Key('chats-list')), findsNothing);
     },
   );
+
+  testWidgets(
+    'Nearby tab renders the broadcast tile, the contact list, and reflects '
+    'the reachable state from nearbyStateProvider',
+    (tester) async {
+      final carolId = DeviceId.fromHex('c3' * 8);
+      final daveId = DeviceId.fromHex('d4' * 8);
+      final nearbyState = NearbyState(
+        contacts: [_contact(carolId, 'Carol'), _contact(daveId, 'Dave')],
+        reachableContactIds: {carolId.hex},
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationsProvider.overrideWith(
+              (ref) => Stream.value(const <Conversation>[]),
+            ),
+            nearbyStateProvider.overrideWith(
+              (ref) => Stream.value(nearbyState),
+            ),
+          ],
+          child: MaterialApp(home: HomeScreen(displayName: 'Alice')),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('home-tab-nearby')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('nearby-broadcast-tile')), findsOneWidget);
+      expect(find.byKey(const Key('nearby-list')), findsOneWidget);
+
+      final carolTile = find.byKey(Key('nearby-contact-tile-${carolId.hex}'));
+      final daveTile = find.byKey(Key('nearby-contact-tile-${daveId.hex}'));
+      expect(carolTile, findsOneWidget);
+      expect(daveTile, findsOneWidget);
+
+      // Carol is reachable, Dave is not -- their subtitle text and
+      // indicator color must reflect that.
+      expect(
+        find.descendant(of: carolTile, matching: find.text('Reachable now')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: daveTile, matching: find.text('Not in range')),
+        findsOneWidget,
+      );
+
+      final theme = Theme.of(tester.element(find.byType(HomeScreen)));
+      final carolIcon = tester.widget<Icon>(
+        find.descendant(of: carolTile, matching: find.byType(Icon)),
+      );
+      final daveIcon = tester.widget<Icon>(
+        find.descendant(of: daveTile, matching: find.byType(Icon)),
+      );
+      expect(carolIcon.color, theme.colorScheme.tertiary);
+      expect(daveIcon.color, theme.colorScheme.outlineVariant);
+    },
+  );
+
+  testWidgets(
+    'Nearby tab shows an empty state when there are no known contacts',
+    (tester) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationsProvider.overrideWith(
+              (ref) => Stream.value(const <Conversation>[]),
+            ),
+            nearbyStateProvider.overrideWith(
+              (ref) => Stream.value(
+                const NearbyState(
+                  contacts: <Contact>[],
+                  reachableContactIds: <String>{},
+                ),
+              ),
+            ),
+          ],
+          child: MaterialApp(home: HomeScreen(displayName: 'Alice')),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('home-tab-nearby')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('nearby-broadcast-tile')), findsOneWidget);
+      expect(find.byKey(const Key('nearby-list')), findsOneWidget);
+      expect(find.byKey(const Key('nearby-empty-state')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Tapping a conversation row on the Chats tab pushes ChatScreen',
+    (tester) async {
+      final dmConvo = Conversation(
+        id: MessageRepository.dmConversationId(bobId),
+        kind: 'dm',
+        contactId: bobId.hex,
+      );
+      final contactStore = _FakeContactStore([_contact(bobId, 'Bob')]);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationsProvider.overrideWith(
+              (ref) => Stream.value([dmConvo]),
+            ),
+            conversationMessagesProvider(
+              dmConvo.id,
+            ).overrideWith((ref) => Stream.value(const <Message>[])),
+            contactStoreProvider.overrideWith((ref) async => contactStore),
+            myDeviceIdProvider.overrideWith((ref) async => myId),
+          ],
+          child: MaterialApp(home: HomeScreen(displayName: 'Alice')),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('home-screen')), findsOneWidget);
+      expect(find.byKey(const Key('chat-screen')), findsNothing);
+
+      await tester.tap(find.byKey(Key('conversation-tile-${dmConvo.id}')));
+      await tester.pumpAndSettle();
+
+      // Navigated: the pushed ChatScreen (keyed 'chat-screen') is up, and
+      // HomeScreen's opaque route has been removed from the tree.
+      expect(find.byKey(const Key('chat-screen')), findsOneWidget);
+      expect(find.byKey(const Key('home-screen')), findsNothing);
+      expect(find.text('Bob'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Tapping the Nearby broadcast tile opens the Nearby channel ChatScreen',
+    (tester) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationsProvider.overrideWith(
+              (ref) => Stream.value(const <Conversation>[]),
+            ),
+            nearbyStateProvider.overrideWith(
+              (ref) => Stream.value(
+                const NearbyState(
+                  contacts: <Contact>[],
+                  reachableContactIds: <String>{},
+                ),
+              ),
+            ),
+          ],
+          child: MaterialApp(home: HomeScreen(displayName: 'Alice')),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('home-tab-nearby')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('nearby-broadcast-tile')));
+      await tester.pumpAndSettle();
+
+      // The Nearby broadcast tile's tap resolves the real
+      // messageRepositoryProvider (via chatSystemProvider) and pushes the
+      // shared Nearby channel's ChatScreen.
+      expect(find.byKey(const Key('chat-screen')), findsOneWidget);
+      expect(find.byKey(const Key('home-screen')), findsNothing);
+      expect(find.text('Nearby'), findsOneWidget);
+
+      // This ChatScreen's conversationMessagesProvider is NOT overridden
+      // here, so it hits a real drift `.watch()` -- flush its teardown
+      // timer before the test ends (see settleDriftWatchTeardown's doc).
+      await settleDriftWatchTeardown(tester);
+    },
+  );
 }
