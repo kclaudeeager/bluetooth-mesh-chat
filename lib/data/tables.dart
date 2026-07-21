@@ -60,6 +60,7 @@ class Conversations extends Table {
 
 /// A single chat message (text, file-transfer notice, or system event)
 /// belonging to a conversation.
+@TableIndex(name: 'idx_messages_conversation_id', columns: {#conversationId})
 class Messages extends Table {
   TextColumn get id => text()();
 
@@ -94,6 +95,7 @@ class Messages extends Table {
 }
 
 /// Metadata for an in-flight or completed file transfer.
+@DataClassName('FileRow')
 class Files extends Table {
   TextColumn get id => text()();
 

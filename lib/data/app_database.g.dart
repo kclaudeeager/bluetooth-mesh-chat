@@ -1351,7 +1351,7 @@ class MessagesCompanion extends UpdateCompanion<Message> {
   }
 }
 
-class $FilesTable extends Files with TableInfo<$FilesTable, File> {
+class $FilesTable extends Files with TableInfo<$FilesTable, FileRow> {
   @override
   final GeneratedDatabase attachedDatabase;
   final String? _alias;
@@ -1463,7 +1463,7 @@ class $FilesTable extends Files with TableInfo<$FilesTable, File> {
   static const String $name = 'files';
   @override
   VerificationContext validateIntegrity(
-    Insertable<File> instance, {
+    Insertable<FileRow> instance, {
     bool isInserting = false,
   }) {
     final context = VerificationContext();
@@ -1542,9 +1542,9 @@ class $FilesTable extends Files with TableInfo<$FilesTable, File> {
   @override
   Set<GeneratedColumn> get $primaryKey => {id};
   @override
-  File map(Map<String, dynamic> data, {String? tablePrefix}) {
+  FileRow map(Map<String, dynamic> data, {String? tablePrefix}) {
     final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
-    return File(
+    return FileRow(
       id: attachedDatabase.typeMapping.read(
         DriftSqlType.string,
         data['${effectivePrefix}id'],
@@ -1590,7 +1590,7 @@ class $FilesTable extends Files with TableInfo<$FilesTable, File> {
   }
 }
 
-class File extends DataClass implements Insertable<File> {
+class FileRow extends DataClass implements Insertable<FileRow> {
   final String id;
   final String name;
   final String mime;
@@ -1611,7 +1611,7 @@ class File extends DataClass implements Insertable<File> {
   /// 'failed').
   final String state;
   final int bytesTransferred;
-  const File({
+  const FileRow({
     required this.id,
     required this.name,
     required this.mime,
@@ -1655,12 +1655,12 @@ class File extends DataClass implements Insertable<File> {
     );
   }
 
-  factory File.fromJson(
+  factory FileRow.fromJson(
     Map<String, dynamic> json, {
     ValueSerializer? serializer,
   }) {
     serializer ??= driftRuntimeOptions.defaultSerializer;
-    return File(
+    return FileRow(
       id: serializer.fromJson<String>(json['id']),
       name: serializer.fromJson<String>(json['name']),
       mime: serializer.fromJson<String>(json['mime']),
@@ -1688,7 +1688,7 @@ class File extends DataClass implements Insertable<File> {
     };
   }
 
-  File copyWith({
+  FileRow copyWith({
     String? id,
     String? name,
     String? mime,
@@ -1698,7 +1698,7 @@ class File extends DataClass implements Insertable<File> {
     String? direction,
     String? state,
     int? bytesTransferred,
-  }) => File(
+  }) => FileRow(
     id: id ?? this.id,
     name: name ?? this.name,
     mime: mime ?? this.mime,
@@ -1709,8 +1709,8 @@ class File extends DataClass implements Insertable<File> {
     state: state ?? this.state,
     bytesTransferred: bytesTransferred ?? this.bytesTransferred,
   );
-  File copyWithCompanion(FilesCompanion data) {
-    return File(
+  FileRow copyWithCompanion(FilesCompanion data) {
+    return FileRow(
       id: data.id.present ? data.id.value : this.id,
       name: data.name.present ? data.name.value : this.name,
       mime: data.mime.present ? data.mime.value : this.mime,
@@ -1727,7 +1727,7 @@ class File extends DataClass implements Insertable<File> {
 
   @override
   String toString() {
-    return (StringBuffer('File(')
+    return (StringBuffer('FileRow(')
           ..write('id: $id, ')
           ..write('name: $name, ')
           ..write('mime: $mime, ')
@@ -1756,7 +1756,7 @@ class File extends DataClass implements Insertable<File> {
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      (other is File &&
+      (other is FileRow &&
           other.id == this.id &&
           other.name == this.name &&
           other.mime == this.mime &&
@@ -1768,7 +1768,7 @@ class File extends DataClass implements Insertable<File> {
           other.bytesTransferred == this.bytesTransferred);
 }
 
-class FilesCompanion extends UpdateCompanion<File> {
+class FilesCompanion extends UpdateCompanion<FileRow> {
   final Value<String> id;
   final Value<String> name;
   final Value<String> mime;
@@ -1809,7 +1809,7 @@ class FilesCompanion extends UpdateCompanion<File> {
        sha256 = Value(sha256),
        direction = Value(direction),
        state = Value(state);
-  static Insertable<File> custom({
+  static Insertable<FileRow> custom({
     Expression<String>? id,
     Expression<String>? name,
     Expression<String>? mime,
@@ -2536,6 +2536,10 @@ abstract class _$AppDatabase extends GeneratedDatabase {
     this,
   );
   late final $SeenPacketsTable seenPackets = $SeenPacketsTable(this);
+  late final Index idxMessagesConversationId = Index(
+    'idx_messages_conversation_id',
+    'CREATE INDEX idx_messages_conversation_id ON messages (conversation_id)',
+  );
   @override
   Iterable<TableInfo<Table, Object?>> get allTables =>
       allSchemaEntities.whereType<TableInfo<Table, Object?>>();
@@ -2547,6 +2551,7 @@ abstract class _$AppDatabase extends GeneratedDatabase {
     files,
     forwardQueueRows,
     seenPackets,
+    idxMessagesConversationId,
   ];
 }
 
@@ -3408,14 +3413,14 @@ class $$FilesTableTableManager
         RootTableManager<
           _$AppDatabase,
           $FilesTable,
-          File,
+          FileRow,
           $$FilesTableFilterComposer,
           $$FilesTableOrderingComposer,
           $$FilesTableAnnotationComposer,
           $$FilesTableCreateCompanionBuilder,
           $$FilesTableUpdateCompanionBuilder,
-          (File, BaseReferences<_$AppDatabase, $FilesTable, File>),
-          File,
+          (FileRow, BaseReferences<_$AppDatabase, $FilesTable, FileRow>),
+          FileRow,
           PrefetchHooks Function()
         > {
   $$FilesTableTableManager(_$AppDatabase db, $FilesTable table)
@@ -3489,14 +3494,14 @@ typedef $$FilesTableProcessedTableManager =
     ProcessedTableManager<
       _$AppDatabase,
       $FilesTable,
-      File,
+      FileRow,
       $$FilesTableFilterComposer,
       $$FilesTableOrderingComposer,
       $$FilesTableAnnotationComposer,
       $$FilesTableCreateCompanionBuilder,
       $$FilesTableUpdateCompanionBuilder,
-      (File, BaseReferences<_$AppDatabase, $FilesTable, File>),
-      File,
+      (FileRow, BaseReferences<_$AppDatabase, $FilesTable, FileRow>),
+      FileRow,
       PrefetchHooks Function()
     >;
 typedef $$ForwardQueueRowsTableCreateCompanionBuilder =
