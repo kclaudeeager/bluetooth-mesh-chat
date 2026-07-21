@@ -3,18 +3,17 @@ import 'dart:typed_data';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:bluetooth_chat/core/crypto/crypto_box.dart';
+import 'package:bluetooth_chat/core/identity/device_id.dart';
 import 'package:bluetooth_chat/core/identity/identity.dart';
+import 'package:bluetooth_chat/core/protocol/packet.dart';
 
 void main() {
-  // ignore: unused_local_variable
-  late Identity alice;
   late Identity bob;
   late Identity eve;
   final box = CryptoBox();
   final aad = Uint8List.fromList(List.generate(28, (i) => i));
 
   setUp(() async {
-    alice = await Identity.generate(displayName: 'Alice');
     bob = await Identity.generate(displayName: 'Bob');
     eve = await Identity.generate(displayName: 'Eve');
   });
@@ -76,7 +75,7 @@ void main() {
       aad: aad,
     );
     final tampered = Uint8List.fromList(sealed);
-    tampered[50] ^= 0xff;
+    tampered[44] ^= 0xff;
     expect(
       () => box.decrypt(
           myX25519KeyPair: bob.x25519KeyPair, box: tampered, aad: aad),
@@ -98,5 +97,28 @@ void main() {
           aad: aad),
       throwsArgumentError,
     );
+  });
+
+  test('aadFor builds messageId|senderId|recipientId|timestampLE, 28 bytes', () {
+    final packet = Packet(
+      version: 1,
+      type: PacketType.message,
+      ttl: 7,
+      flags: 0,
+      messageId: Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]),
+      senderId: DeviceId.fromHex('aabbccddeeff0011'),
+      recipientId: DeviceId.fromHex('1100ffeeddccbbaa'),
+      timestamp: 1750000000,
+      payload: Uint8List(0),
+      signature: Uint8List(64),
+    );
+    final aad = CryptoBox.aadFor(packet);
+    expect(aad.length, 28);
+    expect(aad.sublist(0, 8), [1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(aad.sublist(8, 16), DeviceId.fromHex('aabbccddeeff0011').bytes);
+    expect(aad.sublist(16, 24), DeviceId.fromHex('1100ffeeddccbbaa').bytes);
+    final expectedTs = Uint8List(4)
+      ..buffer.asByteData().setUint32(0, 1750000000, Endian.little);
+    expect(aad.sublist(24, 28), expectedTs);
   });
 }
