@@ -1,17 +1,26 @@
 # bluetooth_chat
 
-The chat application that uses Bluetooth adhoc communication chanel.
+Bluetooth mesh chat: a Flutter app for encrypted messaging and file sharing
+over Bluetooth, with multi-hop relaying between devices.
 
-## Getting Started
+- **Design spec:** `docs/superpowers/specs/2026-07-21-bluetooth-mesh-chat-design.md`
+- **Plans:** `docs/superpowers/plans/`
 
-This project is a starting point for a Flutter application.
+## Status
 
-A few resources to get you started if this is your first Flutter project:
+Phase 1 (this code): pure-Dart protocol/crypto/mesh core under `lib/core/`,
+fully covered by unit + simulated-network tests — no Bluetooth hardware needed.
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+- Identity: Ed25519 + X25519 keypairs; device id = key fingerprint
+- Wire protocol: signed binary packets, link-layer fragmentation
+- E2E encryption: ephemeral X25519 → HKDF → ChaCha20-Poly1305
+- Mesh: TTL-7 flooding, dedup, per-peer rate limiting, store-and-forward
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+Run the suite:
+
+```
+flutter test
+```
+
+Upcoming phases: BLE transport + chat UI (P2), file transfer (P3),
+Wi-Fi QR sharing (P4), mesh on real devices (P5), iOS (P6).

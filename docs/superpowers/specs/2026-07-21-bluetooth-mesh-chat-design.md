@@ -112,7 +112,7 @@ Offset Size Field
 
 **Packet types:** `ANNOUNCE`, `MESSAGE` (encrypted DM), `BROADCAST` (Nearby channel, plaintext+signed), `DELIVERED` (end-to-end receipt), `FILE_OFFER`, `FILE_ACCEPT`, `FILE_CHUNK`, `FILE_ACK`, `FILE_COMPLETE`, `FILE_CANCEL`, `FRAGMENT`.
 
-**Fragmentation:** payloads larger than the link MTU are split into `FRAGMENT` packets (fragmentId, index, count) and reassembled above the transport; fragments of a message share its messageId lineage but carry their own ids for dedup.
+**Fragmentation:** handled at the link layer, below the packet codec: every frame carries a 1-byte kind prefix (whole packet │ fragment); oversized frames are split into fragments (fragmentId, index, count) and reassembled by the receiving hop before decoding. `FRAGMENT` stays reserved as a packet type but is unused.
 
 **File transfer:** `FILE_OFFER` (fileId, name, mime, size, SHA-256) → `FILE_ACCEPT` → `FILE_CHUNK`(fileId, seq, bytes) stream with periodic cumulative `FILE_ACK` → `FILE_COMPLETE` after receiver verifies SHA-256. Resume: receiver's ACK carries a received-bitmap summary so a reconnect continues where it stopped. Chunk size = `transport.mtuFor(peer)` minus overhead (BLE ≈ 400 B; RFCOMM 32 KB). Direct-link only by default; small files (< 64 KB, e.g. thumbnails) may traverse the mesh.
 
@@ -132,7 +132,7 @@ Crypto via the `cryptography` package (pure Dart: Ed25519, X25519, HKDF, ChaCha2
 
 - **Flooding:** on receiving a packet: verify signature → if `messageId` in seen-cache, drop → add to cache → if `recipientId` is me or broadcast, deliver up → if `ttl > 1`, decrement and re-send to all connected peers except the arrival peer. Initial TTL = 7.
 - **Dedup cache:** LRU of messageIds, capacity 10 000, 12 h expiry, persisted periodically so restarts don't cause re-floods.
-- **Store-and-forward:** DM packets for a *known contact* who is currently unreachable are queued (`forward_queue` table, 24 h expiry, 50 MB cap, oldest-first eviction). When any node sees the recipient's ANNOUNCE, it delivers queued packets (flag bit2 set). End-to-end `DELIVERED` receipts let the sender show sent → relayed → delivered states.
+- **Store-and-forward (deliver-on-encounter):** DM packets for a *known contact* who is not on the other end of any live link are queued (`forward_queue`, 24 h expiry, 50 MB cap, oldest-first eviction). When the recipient later connects **directly** to a holding node and announces, that node hands the queued packets over unchanged — flags are signature-covered, so relays never mutate them; flag bit2 is reserved for sender-side use. End-to-end `DELIVERED` receipts let the sender show sent → relayed → delivered states.
 - **Loop safety:** dedup cache is the loop breaker; TTL is the backstop.
 - **Unknown senders:** signatures can only be verified once the sender's ANNOUNCE (carrying its public key) has been seen. ANNOUNCEs flood like everything else, so keys normally arrive first. Until then a relay forwards the packet (dedup + TTL still apply) but never delivers it locally — local delivery always requires a verified signature; ANNOUNCE itself is self-verifying (senderId must equal the hash of the embedded key).
 
