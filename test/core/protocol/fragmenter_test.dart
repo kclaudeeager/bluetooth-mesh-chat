@@ -6,6 +6,16 @@ import 'package:bluetooth_chat/core/protocol/packet_codec.dart';
 Uint8List bytesOf(int length) =>
     Uint8List.fromList(List.generate(length, (i) => i % 256));
 
+Uint8List badFragmentFrame({required int index, required int count}) {
+  final f = Uint8List(LinkFramer.fragmentHeaderLength + 4); // header + 4-byte chunk
+  f[0] = LinkFramer.kindFragment;
+  // fragId bytes [1..9) left as zero
+  final bd = ByteData.sublistView(f);
+  bd.setUint16(9, index, Endian.little);
+  bd.setUint16(11, count, Endian.little);
+  return f;
+}
+
 void main() {
   final framer = LinkFramer();
 
@@ -86,5 +96,26 @@ void main() {
     expect(() => framer.frame(bytesOf(40000), 46), throwsArgumentError);
     // just under the cap is fine: 1024 * 33 = 33792 bytes max at mtu 46
     expect(() => framer.frame(bytesOf(33792), 46), returnsNormally);
+  });
+
+  test('reassembler rejects fragment with count == 0', () {
+    final re = Reassembler();
+    expect(() => re.accept('p', badFragmentFrame(index: 0, count: 0)),
+        throwsA(isA<PacketFormatException>()));
+  });
+
+  test('reassembler rejects fragment with count > maxFragments', () {
+    final re = Reassembler();
+    expect(
+      () => re.accept('p',
+          badFragmentFrame(index: 0, count: LinkFramer.maxFragments + 1)),
+      throwsA(isA<PacketFormatException>()),
+    );
+  });
+
+  test('reassembler rejects fragment with index >= count', () {
+    final re = Reassembler();
+    expect(() => re.accept('p', badFragmentFrame(index: 5, count: 5)),
+        throwsA(isA<PacketFormatException>()));
   });
 }
