@@ -1,0 +1,66 @@
+import 'package:bluetooth_chat/app/providers.dart';
+import 'package:bluetooth_chat/data/app_database.dart';
+import 'package:drift/native.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:riverpod/misc.dart' show Override;
+
+import '../support/fake_ble_permissions.dart';
+import '../support/fake_secure_storage.dart';
+
+/// Shared provider overrides for widget tests under `test/ui/`.
+///
+/// - [storage] backs [secureStorageProvider] (defaults to a fresh, empty
+///   [FakeSecureStorage] -- pass a pre-seeded one to land on a specific
+///   identity state, e.g. a corrupted or already-onboarded blob).
+/// - [blePermissions] backs [blePermissionsProvider] (defaults to a
+///   [FakeBlePermissions] that grants immediately) so the onboarding
+///   permission step never touches the real `permission_handler` plugin,
+///   which isn't available under `flutter test`'s host platform.
+/// - [appDatabaseProvider] is overridden with an isolated in-memory drift
+///   database defensively: nothing `RootGate`/`OnboardingScreen`/the
+///   placeholder `HomeScreen` builds in Phase 2b Task 3 reads it yet, but
+///   overriding it up front means the real on-device `AppDatabase.connect()`
+///   is never at risk of being constructed if that changes later.
+List<Override> testOverrides({
+  FakeSecureStorage? storage,
+  FakeBlePermissions? blePermissions,
+}) {
+  return [
+    secureStorageProvider.overrideWithValue(storage ?? FakeSecureStorage()),
+    blePermissionsProvider.overrideWithValue(
+      blePermissions ?? FakeBlePermissions(),
+    ),
+    appDatabaseProvider.overrideWith((ref) {
+      final db = AppDatabase(NativeDatabase.memory());
+      ref.onDispose(db.close);
+      return db;
+    }),
+  ];
+}
+
+/// Call at the end of any widget test that reaches a screen backed by a
+/// drift-watched provider (`conversationsProvider`/
+/// `conversationMessagesProvider` -- i.e. anything that renders
+/// `HomeScreen` or `ChatScreen`).
+///
+/// Cancelling a drift `.watch()` query schedules a zero-duration `Timer`
+/// internally (`StreamQueryStore.markAsClosed`) that normally fires on the
+/// very next microtask. But `flutter_test`'s own end-of-test widget-tree
+/// teardown (which is what actually disposes the `ProviderScope`/
+/// `ProviderContainer`, and therefore triggers that cancellation) happens
+/// too late in the test's lifecycle for the timer to have fired before
+/// `_verifyInvariants` asserts `!timersPending` -- failing the test with "A
+/// Timer is still pending even after the widget tree was disposed", even
+/// though nothing is actually leaking.
+///
+/// Unmounting the tree ourselves (by pumping an unrelated widget) and then
+/// pumping once flushes that timer while the test is still in control of
+/// its own zone, sidestepping the ordering problem. `addTearDown` does NOT
+/// work for this (empirically: it runs too late, after the same invariant
+/// check) -- this must be awaited directly in the test body, as the last
+/// step.
+Future<void> settleDriftWatchTeardown(WidgetTester tester) async {
+  await tester.pumpWidget(const SizedBox());
+  await tester.pump(const Duration(milliseconds: 1));
+}

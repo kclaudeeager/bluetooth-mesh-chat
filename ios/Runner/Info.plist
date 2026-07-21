@@ -4,6 +4,17 @@
 <dict>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Bluetooth Chat uses Bluetooth to find nearby devices and relay your end-to-end encrypted messages across the mesh, even with no internet.</string>
+	<key>NSBluetoothPeripheralUsageDescription</key>
+	<string>Bluetooth Chat advertises over Bluetooth so nearby devices can reach you and relay messages through your device.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Bluetooth Chat uses the camera to scan a contact's QR code and verify their identity.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>bluetooth-central</string>
+		<string>bluetooth-peripheral</string>
+	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>

@@ -41,10 +41,21 @@ dependencies:
   drift_flutter: ^0.3.1
   flutter_secure_storage: ^10.3.1
   bluetooth_low_energy: ^6.2.1
+  permission_handler: ^12.0.3
+  qr_flutter: ^4.1.0
+  mobile_scanner: ^7.4.0
+  device_info_plus: ^13.2.0
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
+
+  # Needed directly (not just transitively via flutter_riverpod) so test
+  # helpers can name the `Override` type (e.g. a `List<Override>` of
+  # provider overrides shared across widget tests) -- `Override` is only
+  # exported from riverpod's `misc.dart` entrypoint, not from
+  # `flutter_riverpod.dart` itself.
+  riverpod: ^3.3.2
 
   # The "flutter_lints" package below contains a set of recommended lints to
   # encourage good coding practices. The lint set provided by the package is

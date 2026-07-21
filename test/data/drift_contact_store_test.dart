@@ -106,4 +106,139 @@ void main() {
     await store2.init();
     expect(store2.lastSeen(aliceId), DateTime.utc(2026, 3, 2));
   });
+
+  // --- Verification (Phase 2b Task 5, spec §5) ---
+
+  group('setVerified', () {
+    test('sets the verified flag in the mirror and persists it', () async {
+      final store = DriftContactStore(db);
+      await store.init();
+      final alice = await Identity.generate(displayName: 'Alice');
+      final aliceId = await alice.deviceId;
+      store.upsertFromAnnounce(aliceId, await payloadFor(alice));
+      await store.flush();
+
+      var verification = await store.watchVerification(aliceId).first;
+      expect(verification!.verified, isFalse);
+
+      await store.setVerified(aliceId, true);
+
+      verification = await store.watchVerification(aliceId).first;
+      expect(verification!.verified, isTrue);
+
+      // Persisted, not just mirrored -- a fresh store over the same DB
+      // sees it too.
+      final rows = await db.select(db.contacts).get();
+      expect(rows.single.verified, isTrue);
+    });
+
+    test('can un-verify', () async {
+      final store = DriftContactStore(db);
+      await store.init();
+      final alice = await Identity.generate(displayName: 'Alice');
+      final aliceId = await alice.deviceId;
+      store.upsertFromAnnounce(aliceId, await payloadFor(alice));
+      await store.setVerified(aliceId, true);
+      await store.flush();
+
+      await store.setVerified(aliceId, false);
+
+      final verification = await store.watchVerification(aliceId).first;
+      expect(verification!.verified, isFalse);
+    });
+  });
+
+  group('key-change detection (upsertFromAnnounce)', () {
+    test('a brand-new contact starts unverified with no key-change stamp',
+        () async {
+      final store = DriftContactStore(db);
+      await store.init();
+      final alice = await Identity.generate(displayName: 'Alice');
+      final aliceId = await alice.deviceId;
+
+      store.upsertFromAnnounce(aliceId, await payloadFor(alice));
+      await store.flush();
+
+      final verification = await store.watchVerification(aliceId).first;
+      expect(verification!.verified, isFalse);
+      expect(verification.keyChangedAt, isNull);
+    });
+
+    test(
+        're-announcing the SAME key preserves an existing verified flag '
+        'and does not stamp a key change', () async {
+      var now = DateTime.utc(2026, 4, 1);
+      final store = DriftContactStore(db, clock: () => now);
+      await store.init();
+      final alice = await Identity.generate(displayName: 'Alice');
+      final aliceId = await alice.deviceId;
+
+      store.upsertFromAnnounce(aliceId, await payloadFor(alice));
+      await store.setVerified(aliceId, true);
+      await store.flush();
+
+      // A later announce from the SAME identity (unchanged key) --
+      // simulates a periodic re-ANNOUNCE / reconnect.
+      now = DateTime.utc(2026, 4, 2);
+      store.upsertFromAnnounce(aliceId, await payloadFor(alice));
+      await store.flush();
+
+      final verification = await store.watchVerification(aliceId).first;
+      expect(verification!.verified, isTrue,
+          reason: 'verified must survive an unchanged-key re-announce');
+      expect(verification.keyChangedAt, isNull);
+      // lastSeenAt still advances, though.
+      expect(store.lastSeen(aliceId), now);
+    });
+
+    test(
+        'a DIFFERENT key under the same fingerprint stamps keyChangedAt and '
+        'clears verified', () async {
+      var now = DateTime.utc(2026, 5, 1);
+      final store = DriftContactStore(db, clock: () => now);
+      await store.init();
+      final alice = await Identity.generate(displayName: 'Alice');
+      final aliceId = await alice.deviceId;
+
+      store.upsertFromAnnounce(aliceId, await payloadFor(alice));
+      await store.setVerified(aliceId, true);
+      await store.flush();
+      var verification = await store.watchVerification(aliceId).first;
+      expect(verification!.verified, isTrue);
+      expect(verification.keyChangedAt, isNull);
+
+      // A DIFFERENT Ed25519 key claiming the same fingerprint would
+      // actually derive a different DeviceId in reality (fingerprint IS
+      // hash(edPub)) -- but MeshRouter/tests may re-key an existing
+      // fingerprint entry directly to simulate a compromised/rotated key
+      // scenario (e.g. via a crafted payload). Model that here by upserting
+      // a payload with a different Ed25519 key under the SAME id.
+      final mallory = await Identity.generate(displayName: 'Alice');
+      now = DateTime.utc(2026, 5, 2);
+      final rekeyedPayload = AnnouncePayload(
+        ed25519PublicKey: await mallory.ed25519PublicBytes,
+        x25519PublicKey: await alice.x25519PublicBytes,
+        displayName: 'Alice',
+      );
+      store.upsertFromAnnounce(aliceId, rekeyedPayload);
+      await store.flush();
+
+      verification = await store.watchVerification(aliceId).first;
+      expect(verification!.verified, isFalse,
+          reason: 'a key change must clear verified (spec §5)');
+      expect(verification.keyChangedAt, now);
+
+      final rows = await db.select(db.contacts).get();
+      expect(rows.single.verified, isFalse);
+      expect(rows.single.keyChangedAt, now.millisecondsSinceEpoch);
+    });
+
+    test('watchVerification is null for an unknown contact', () async {
+      final store = DriftContactStore(db);
+      await store.init();
+      final ghost = await (await Identity.generate(displayName: 'G')).deviceId;
+      final verification = await store.watchVerification(ghost).first;
+      expect(verification, isNull);
+    });
+  });
 }

@@ -1,13 +1,46 @@
 import 'dart:developer' as developer;
 import 'dart:typed_data';
 
-import 'package:drift/drift.dart' show InsertMode;
+import 'package:drift/drift.dart' show InsertMode, Value;
 
 import '../core/identity/device_id.dart';
 import '../core/mesh/contact_store.dart';
 import '../core/protocol/announce_payload.dart';
 import 'app_database.dart' hide Contact;
 import 'app_database.dart' as drift_row show Contact;
+
+/// A contact's verification state (spec §5): whether the user has manually
+/// confirmed its fingerprint (e.g. via the QR show/scan flow), and when its
+/// Ed25519 key last changed, if ever.
+///
+/// This is kept OUT of the core [Contact] domain type on purpose: that type
+/// is what `MeshRouter` (a `lib/core` component we must not touch) is typed
+/// against, and it has no need for UI-only trust bookkeeping. UI code reads
+/// this instead via [DriftContactStore.watchVerification].
+class ContactVerification {
+  final bool verified;
+  final DateTime? keyChangedAt;
+
+  const ContactVerification({required this.verified, this.keyChangedAt});
+}
+
+/// Internal (mirror-only) record of a contact's verification bookkeeping --
+/// not exposed directly; see [ContactVerification] for the public shape.
+class _VerificationMeta {
+  final bool verified;
+  final DateTime? keyChangedAt;
+
+  const _VerificationMeta({required this.verified, this.keyChangedAt});
+}
+
+bool _publicKeyEquals(Uint8List a, Uint8List b) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
 
 /// Durable, drift-backed [ContactStore].
 ///
@@ -38,22 +71,45 @@ import 'app_database.dart' as drift_row show Contact;
 /// write-behind completing loses that one update) for keeping `MeshRouter`
 /// fully synchronous. Given contacts are re-learned from the next ANNOUNCE
 /// on reconnect, that window is acceptable for this app.
+///
+/// ## Key-change detection + verification (spec §5, Phase 2b Task 5)
+///
+/// `verified`/`keyChangedAt` are additive columns nobody wrote before this
+/// task. Because [upsertFromAnnounce]'s write uses `InsertMode.insertOrReplace`
+/// (it replaces the ENTIRE row, to keep the write a single statement), simply
+/// leaving those columns out of the companion would silently reset them to
+/// their defaults (`false`/`null`) on every single re-announce -- not just on
+/// an actual key change. To avoid that, this class keeps a second in-memory
+/// mirror, [_verificationByHex], hydrated in [init] and updated synchronously
+/// in [upsertFromAnnounce]/[setVerified], and every write explicitly carries
+/// forward (or intentionally resets) those two columns:
+/// - **Unchanged key** (including a brand-new contact's first announce):
+///   `verified`/`keyChangedAt` are carried forward unchanged.
+/// - **Changed key** (a contact already existed under this fingerprint with
+///   a DIFFERENT stored Ed25519 key): `verified` is forced back to `false`
+///   and `keyChangedAt` is stamped with the current time -- per spec §5,
+///   "a contact's key changing triggers a prominent warning and clears
+///   verified".
 class DriftContactStore implements ContactStore {
   final AppDatabase _db;
   final DateTime Function() _clock;
   final Map<String, Contact> _byHex = {};
+  final Map<String, _VerificationMeta> _verificationByHex = {};
   Future<void> _writeChain = Future<void>.value();
 
   DriftContactStore(this._db, {DateTime Function()? clock})
       : _clock = clock ?? DateTime.now;
 
-  /// Hydrates the in-memory mirror from existing rows. Must be awaited
+  /// Hydrates the in-memory mirrors from existing rows. Must be awaited
   /// before this store is used (e.g. wired into a `MeshRouter`).
   Future<void> init() async {
     final rows = await _db.select(_db.contacts).get();
     _byHex
       ..clear()
       ..addEntries(rows.map((r) => MapEntry(r.fingerprint, _toContact(r))));
+    _verificationByHex
+      ..clear()
+      ..addEntries(rows.map((r) => MapEntry(r.fingerprint, _toMeta(r))));
   }
 
   /// Awaits all writes scheduled so far. Not part of [ContactStore] — a
@@ -74,16 +130,50 @@ class DriftContactStore implements ContactStore {
             DateTime.fromMillisecondsSinceEpoch(r.lastSeenAt, isUtc: true),
       );
 
-  void _scheduleWrite(Future<void> Function() op) {
-    _writeChain = _writeChain.then((_) => op()).catchError((Object e, StackTrace st) {
+  _VerificationMeta _toMeta(drift_row.Contact r) => _VerificationMeta(
+        verified: r.verified,
+        keyChangedAt: r.keyChangedAt == null
+            ? null
+            : DateTime.fromMillisecondsSinceEpoch(r.keyChangedAt!, isUtc: true),
+      );
+
+  /// Schedules [op] to run after every previously-scheduled write, in the
+  /// order scheduled, and returns a `Future` that completes (or errors) with
+  /// THAT specific op's own outcome. A write failure is always logged (so a
+  /// later-queued write is never silently dropped by an unhandled rejection
+  /// breaking the chain), independent of whether the caller of this method
+  /// awaits the returned `Future` or discards it.
+  Future<void> _appendWrite(Future<void> Function() op) {
+    final result = _writeChain.then((_) => op());
+    _writeChain = result.catchError((Object e, StackTrace st) {
       developer.log('DriftContactStore write failed: $e',
           name: 'DriftContactStore', error: e, stackTrace: st);
     });
+    return result;
   }
 
   @override
   void upsertFromAnnounce(DeviceId id, AnnouncePayload payload) {
     final now = _clock();
+    final existing = _byHex[id.hex];
+    final keyChanged = existing != null &&
+        !_publicKeyEquals(existing.ed25519PublicKey, payload.ed25519PublicKey);
+
+    final previousMeta = _verificationByHex[id.hex];
+    final DateTime? keyChangedAt;
+    final bool verified;
+    if (keyChanged) {
+      // Spec §5: a contact's key changing clears "verified" and flags a
+      // warning (surfaced by the UI via [watchVerification]).
+      keyChangedAt = now;
+      verified = false;
+    } else {
+      keyChangedAt = previousMeta?.keyChangedAt;
+      verified = previousMeta?.verified ?? false;
+    }
+    _verificationByHex[id.hex] =
+        _VerificationMeta(verified: verified, keyChangedAt: keyChangedAt);
+
     _byHex[id.hex] = Contact(
       id: id,
       ed25519PublicKey: payload.ed25519PublicKey,
@@ -91,16 +181,55 @@ class DriftContactStore implements ContactStore {
       displayName: payload.displayName,
       lastSeenAt: now,
     );
-    _scheduleWrite(() => _db.into(_db.contacts).insert(
+    _appendWrite(() => _db.into(_db.contacts).insert(
           ContactsCompanion.insert(
             fingerprint: id.hex,
             ed25519Pub: payload.ed25519PublicKey,
             x25519Pub: payload.x25519PublicKey,
             displayName: payload.displayName,
             lastSeenAt: now.millisecondsSinceEpoch,
+            verified: Value(verified),
+            keyChangedAt: Value(keyChangedAt?.millisecondsSinceEpoch),
           ),
           mode: InsertMode.insertOrReplace,
         ));
+  }
+
+  /// Sets whether [id]'s contact is manually verified (e.g. the user scanned
+  /// their QR code and it matched) — updates the in-memory mirror
+  /// immediately and awaits the durable write, so callers (UI actions, or a
+  /// test) can rely on the change having reached the database once this
+  /// `Future` completes.
+  ///
+  /// Not part of [ContactStore]: this is a UI-triggered action, not
+  /// something `MeshRouter` ever calls, so there is no requirement it stay
+  /// synchronous.
+  Future<void> setVerified(DeviceId id, bool verified) {
+    final previous = _verificationByHex[id.hex];
+    _verificationByHex[id.hex] = _VerificationMeta(
+      verified: verified,
+      keyChangedAt: previous?.keyChangedAt,
+    );
+    return _appendWrite(
+      () => (_db.update(_db.contacts)
+            ..where((t) => t.fingerprint.equals(id.hex)))
+          .write(ContactsCompanion(verified: Value(verified))),
+    );
+  }
+
+  /// Reactive per-contact verification state (see [ContactVerification]) --
+  /// `null` while the contact doesn't exist (yet). Backed directly by a
+  /// drift `.watchSingleOrNull()` query, so it updates on every change made
+  /// through this store (a new [upsertFromAnnounce] detecting a key change,
+  /// or [setVerified]), without polling.
+  ///
+  /// Not part of [ContactStore] — an additive read path the UI (Phase 2b
+  /// Task 5's Contact Detail screen) uses directly.
+  Stream<ContactVerification?> watchVerification(DeviceId id) {
+    return (_db.select(_db.contacts)
+          ..where((t) => t.fingerprint.equals(id.hex)))
+        .watchSingleOrNull()
+        .map((row) => row == null ? null : _toMeta(row)._toVerification());
   }
 
   @override
@@ -113,4 +242,9 @@ class DriftContactStore implements ContactStore {
   DateTime? lastSeen(DeviceId id) => _byHex[id.hex]?.lastSeenAt;
   @override
   List<Contact> get all => List.unmodifiable(_byHex.values);
+}
+
+extension on _VerificationMeta {
+  ContactVerification _toVerification() =>
+      ContactVerification(verified: verified, keyChangedAt: keyChangedAt);
 }

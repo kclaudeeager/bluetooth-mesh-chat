@@ -28,21 +28,27 @@
 library;
 
 import 'dart:async';
+import 'dart:developer' as developer;
+import 'dart:io' show Platform;
+import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+import '../core/identity/device_id.dart';
 import '../core/identity/identity.dart';
 import '../core/mesh/contact_store.dart';
 import '../core/mesh/forward_queue.dart';
 import '../core/mesh/mesh_router.dart';
 import '../core/transport/transport.dart';
-import '../data/app_database.dart';
+import '../data/app_database.dart' hide Contact;
 import '../data/drift_contact_store.dart';
 import '../data/drift_forward_queue.dart';
 import '../data/message_repository.dart';
 import '../services/chat_service.dart';
 import '../services/identity_store.dart';
+import '../services/permissions.dart';
+import '../transport/ble/ble_transport.dart';
 import 'null_transport.dart';
 
 /// Disables Riverpod's built-in automatic retry-with-backoff for every
@@ -106,26 +112,58 @@ final identityStoreProvider = Provider<IdentityStore>((ref) {
 /// `switch`/pattern match on `AsyncValue`) and show a recovery screen —
 /// this file only documents where the error surfaces; it does not attempt
 /// any recovery itself.
-final identityProvider = FutureProvider<Identity>(
-  (ref) {
-    return ref.watch(identityStoreProvider).loadOrCreate(
-          defaultDisplayName: () => 'New Device',
-        );
-  },
+final identityProvider = FutureProvider<Identity>((ref) {
+  return ref
+      .watch(identityStoreProvider)
+      .loadOrCreate(defaultDisplayName: () => 'New Device');
+}, retry: _noRetry);
+
+/// Whether this device has completed onboarding (display-name confirmation
+/// + the BLE permission walkthrough) — see [IdentityStore.isOnboarded] for
+/// why this can't be inferred from the identity itself.
+///
+/// The UI (Phase 2b's `RootGate`) watches this alongside [identityProvider]
+/// to decide between the onboarding flow and the home screen. Onboarding
+/// completion calls `ref.invalidate(onboardedProvider)` after
+/// `IdentityStore.setOnboarded()` to make that transition happen; the
+/// identity-recovery flow does the same after `IdentityStore.reset()` so a
+/// freshly-regenerated identity is correctly treated as not-yet-onboarded.
+final onboardedProvider = FutureProvider<bool>(
+  (ref) => ref.watch(identityStoreProvider).isOnboarded(),
   retry: _noRetry,
 );
 
+/// The injectable BLE runtime-permissions backend (see
+/// `lib/services/permissions.dart`).
+///
+/// The real app uses [PermissionHandlerBlePermissions] (backed by the
+/// `permission_handler` plugin). Widget tests override this with
+/// `FakeBlePermissions` so the onboarding permission step never touches the
+/// real plugin, which isn't available under `flutter test`'s host platform.
+final blePermissionsProvider = Provider<BlePermissions>((ref) {
+  return PermissionHandlerBlePermissions();
+});
+
 /// The mesh transport.
 ///
-/// THERE IS NO BLE TRANSPORT YET. [NullTransport] is a placeholder — no
-/// peers ever, every send throws — that lets the rest of the graph
-/// (identity, persistence, router, chat service) start up and be exercised
-/// end-to-end without hardware. It will be replaced by `BleTransport` in
-/// Phase 2b; nothing else in this file depends on anything beyond the
-/// [Transport] interface, so that swap is local to this one provider.
-/// Tests override this with a transport they can drive directly (e.g. an
-/// `InMemoryNetwork` node).
-final transportProvider = Provider<Transport>((ref) => NullTransport());
+/// Platform-gated (Phase 2b Task 6): [BleTransport] on Android and iOS —
+/// the only platforms `bluetooth_low_energy` actually supports a dual
+/// central+peripheral GATT role on — and [NullTransport] everywhere else
+/// (macOS/Windows/Linux/web), so a desktop/web build still composes (no
+/// peers ever, but nothing crashes).
+///
+/// This also covers `flutter test`: the test runner executes on the host
+/// (macOS/Linux/Windows), so `Platform.isAndroid`/`Platform.isIOS` are both
+/// false there and this resolves to [NullTransport] by default — exactly
+/// what every existing widget/unit test expects. Tests that want a
+/// transport they can drive directly (e.g. an `InMemoryNetwork` node)
+/// override this provider explicitly, same as before.
+final transportProvider = Provider<Transport>((ref) {
+  if (Platform.isAndroid || Platform.isIOS) {
+    return BleTransport();
+  }
+  return NullTransport();
+});
 
 /// Holds every object [chatSystemProvider] constructs, once fully wired and
 /// started. UI code (Phase 2b) reads from this (directly, or via the
@@ -139,6 +177,19 @@ class ChatSystem {
   final MessageRepository messageRepository;
   final ChatService chatService;
 
+  /// Whether the underlying transport's `start()` actually came up (Phase
+  /// 2b Task 6). `true` for [NullTransport] (a no-op `start()` that never
+  /// fails) and for a [BleTransport] whose radio init succeeded; `false`
+  /// when [BleTransport.start] threw (Bluetooth off, permission denied,
+  /// unsupported hardware) OR timed out without ever completing (the iOS
+  /// hang described in [startTimeoutProvider]'s doc), and
+  /// [_ResilientTransport] swallowed it so the rest of the graph could
+  /// still compose. See [bluetoothAvailableProvider] for the reactive
+  /// projection UI code can watch to show a "Bluetooth unavailable"
+  /// indication instead of a hard error screen (or an endless loading
+  /// screen).
+  final bool transportAvailable;
+
   const ChatSystem({
     required this.identity,
     required this.router,
@@ -146,7 +197,120 @@ class ChatSystem {
     required this.forwardQueue,
     required this.messageRepository,
     required this.chatService,
+    required this.transportAvailable,
   });
+}
+
+/// How long [_ResilientTransport.start] waits for the wrapped transport's
+/// own `start()` before treating it as failed.
+///
+/// `BleTransport.start()` on iOS resolves only when a CoreBluetooth
+/// delegate callback fires — the `bluetooth_low_energy` plugin imposes no
+/// timeout of its own. When Bluetooth is off or the runtime permission is
+/// denied, that callback can simply never fire, so `start()` doesn't
+/// throw — it *hangs forever*. Left unbounded, that hang would propagate
+/// straight through `router.start()` into [chatSystemProvider], which
+/// would then never resolve, leaving the app stuck on its loading screen
+/// forever — exactly the failure mode [_ResilientTransport] exists to
+/// prevent (see its doc). 8 seconds is generous for a real radio to come
+/// up while still being far short of "forever".
+///
+/// Exposed as its own [Provider] (rather than a constant baked into
+/// [_ResilientTransport]) purely so tests can override it to a few
+/// milliseconds and exercise the timeout path without actually waiting 8
+/// seconds; see test/app/providers_test.dart's `_HangingStartTransport`
+/// test.
+final startTimeoutProvider = Provider<Duration>((ref) {
+  return const Duration(seconds: 8);
+});
+
+/// Wraps a [Transport] so neither a thrown failure nor a hang in [start]
+/// ever propagates out of [MeshRouter.start] and aborts
+/// [chatSystemProvider]'s composition.
+///
+/// `BleTransport.start()` calls straight into the `bluetooth_low_energy`
+/// plugin's `startAdvertising`/`startDiscovery`, which can throw if
+/// Bluetooth is off, the runtime permission was denied, or the hardware
+/// doesn't support peripheral mode (see that class's doc, "What is and
+/// isn't verified") — but on iOS it can also simply *hang forever* instead
+/// of throwing, because the plugin's `start()` only completes when a
+/// CoreBluetooth delegate callback fires, and nothing fires that callback
+/// when Bluetooth is off / the permission is denied (see
+/// [startTimeoutProvider]'s doc). `lib/core`'s `MeshRouter.start()` is
+/// `await transport.start()` unguarded, and per this phase's plan must not
+/// be modified — so the guard lives here, at the composition-root
+/// boundary, instead: wrap the transport itself so its own `start()`
+/// never throws AND never takes longer than [startTimeout], and remember
+/// whether it actually came up ([isAvailable]) so the UI can surface a
+/// non-fatal indication rather than the app failing to boot (or hanging on
+/// it forever).
+///
+/// The mesh simply won't discover or connect to anything until the
+/// underlying issue is resolved and the app is relaunched (there is no
+/// retry loop here — keeping this simple is deliberate for this phase; see
+/// plan Task 6).
+class _ResilientTransport implements Transport {
+  _ResilientTransport(
+    this._inner, {
+    this.startTimeout = const Duration(seconds: 8),
+  });
+
+  final Transport _inner;
+
+  /// How long [start] waits for [_inner]'s own `start()` before treating it
+  /// as failed. See [startTimeoutProvider]'s doc for why this must be
+  /// injectable rather than a hard-coded constant.
+  final Duration startTimeout;
+
+  bool _available = false;
+
+  /// Whether [_inner]'s [start] completed (without throwing or timing out).
+  /// `false` until [start] has actually been called.
+  bool get isAvailable => _available;
+
+  @override
+  Stream<PeerEvent> get peerEvents => _inner.peerEvents;
+
+  @override
+  Stream<InboundFrame> get inbound => _inner.inbound;
+
+  @override
+  Set<PeerId> get connectedPeers => _inner.connectedPeers;
+
+  @override
+  Future<void> send(PeerId peer, Uint8List frame) => _inner.send(peer, frame);
+
+  @override
+  int mtuFor(PeerId peer) => _inner.mtuFor(peer);
+
+  @override
+  Future<void> start() async {
+    try {
+      // .timeout's onTimeout throws instead of completing so a hang is
+      // funneled into the exact same catch/log/isAvailable=false path as a
+      // thrown failure below — one failure path for both cases.
+      await _inner.start().timeout(
+        startTimeout,
+        onTimeout: () {
+          throw TimeoutException(
+            'Transport.start() did not complete within $startTimeout',
+          );
+        },
+      );
+      _available = true;
+    } catch (e, st) {
+      _available = false;
+      developer.log(
+        'Transport failed to start (Bluetooth off / permission denied?): $e',
+        name: 'ChatSystem',
+        error: e,
+        stackTrace: st,
+      );
+    }
+  }
+
+  @override
+  Future<void> stop() => _inner.stop();
 }
 
 /// The composition root. Performs every async construction/hydration/start
@@ -157,8 +321,10 @@ class ChatSystem {
 /// 2. construct [DriftContactStore]/[DriftForwardQueue] over
 ///    [appDatabaseProvider] and `await` their `init()` (hydrate from disk)
 ///    — required before a [MeshRouter] is allowed to use them.
-/// 3. construct [MeshRouter] from the identity, [transportProvider], and
-///    the now-hydrated stores, and `await router.start()`.
+/// 3. construct [MeshRouter] from the identity, [transportProvider] wrapped
+///    in [_ResilientTransport] (so a transport `start()` failure — see that
+///    class's doc — can't abort composition), and the now-hydrated stores,
+///    and `await router.start()`.
 /// 4. construct [MessageRepository] over the same database.
 /// 5. construct [ChatService] and `await chatService.start()` (subscribes
 ///    to `router.delivered`).
@@ -177,7 +343,13 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
   await contactStore.init();
   await forwardQueue.init();
 
-  final transport = ref.watch(transportProvider);
+  // Wrapped so BleTransport.start() throwing OR hanging (Bluetooth off,
+  // permission denied) can't propagate out of router.start() and fail (or
+  // stall) this whole FutureProvider — see _ResilientTransport's doc.
+  final transport = _ResilientTransport(
+    ref.watch(transportProvider),
+    startTimeout: ref.watch(startTimeoutProvider),
+  );
   final router = MeshRouter(
     identity: identity,
     transport: transport,
@@ -207,6 +379,7 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
     forwardQueue: forwardQueue,
     messageRepository: messageRepository,
     chatService: chatService,
+    transportAvailable: transport.isAvailable,
   );
 }, retry: _noRetry);
 
@@ -224,6 +397,29 @@ final contactStoreProvider = FutureProvider<ContactStore>(
   retry: _noRetry,
 );
 
+/// Reactive per-contact verification state (spec §5 QR verify/key-change),
+/// for the Contact Detail screen (Phase 2b Task 5).
+///
+/// [ContactStore] itself has no notion of "verified"/"key changed" -- those
+/// columns are additive, read through [DriftContactStore.watchVerification]
+/// (not part of the [ContactStore] interface, since that interface must
+/// stay synchronous for `MeshRouter`). If [chatSystemProvider] somehow ends
+/// up wired with a non-[DriftContactStore] contact store (never true in the
+/// real app; only a hard-coded [InMemoryContactStore] elsewhere would do
+/// that), this yields `null` rather than throwing, so a test/host that
+/// swaps the contact store entirely just sees "no verification data" instead
+/// of a crash.
+final contactVerificationProvider =
+    StreamProvider.family<ContactVerification?, DeviceId>((ref, id) async* {
+  final system = await ref.watch(chatSystemProvider.future);
+  final store = system.contactStore;
+  if (store is! DriftContactStore) {
+    yield null;
+    return;
+  }
+  yield* store.watchVerification(id);
+}, retry: _noRetry);
+
 /// Convenience projection of [chatSystemProvider] for UI code that only
 /// needs the forward queue.
 final forwardQueueProvider = FutureProvider<ForwardQueue>(
@@ -234,8 +430,7 @@ final forwardQueueProvider = FutureProvider<ForwardQueue>(
 /// Convenience projection of [chatSystemProvider] for UI code that only
 /// needs the message repository.
 final messageRepositoryProvider = FutureProvider<MessageRepository>(
-  (ref) async =>
-      (await ref.watch(chatSystemProvider.future)).messageRepository,
+  (ref) async => (await ref.watch(chatSystemProvider.future)).messageRepository,
   retry: _noRetry,
 );
 
@@ -243,6 +438,17 @@ final messageRepositoryProvider = FutureProvider<MessageRepository>(
 /// needs the chat service.
 final chatServiceProvider = FutureProvider<ChatService>(
   (ref) async => (await ref.watch(chatSystemProvider.future)).chatService,
+  retry: _noRetry,
+);
+
+/// Convenience projection of [chatSystemProvider] for UI code that wants to
+/// show a non-fatal "Bluetooth unavailable — turn it on to connect"
+/// indication (Phase 2b Task 6) instead of a hard error screen when the
+/// transport failed to start. See [ChatSystem.transportAvailable] /
+/// [_ResilientTransport] for why a failed `start()` doesn't already surface
+/// as an `AsyncError` here.
+final bluetoothAvailableProvider = FutureProvider<bool>(
+  (ref) async => (await ref.watch(chatSystemProvider.future)).transportAvailable,
   retry: _noRetry,
 );
 
@@ -258,22 +464,77 @@ final chatServiceProvider = FutureProvider<ChatService>(
 /// should keep a listener alive first (e.g. `container.listen(provider, (_,
 /// _) {})`) before awaiting `.future` — see `test/app/providers_test.dart`'s
 /// `_readStream` helper.
-final conversationsProvider = StreamProvider<List<Conversation>>(
-  (ref) async* {
-    final system = await ref.watch(chatSystemProvider.future);
-    yield* system.messageRepository.watchConversations();
-  },
-  retry: _noRetry,
-);
+final conversationsProvider = StreamProvider<List<Conversation>>((ref) async* {
+  final system = await ref.watch(chatSystemProvider.future);
+  yield* system.messageRepository.watchConversations();
+}, retry: _noRetry);
 
 /// Reactive stream of every message in one conversation, oldest first (see
 /// `MessageRepository.watchConversation`). Waits for [chatSystemProvider]
 /// to finish composing before subscribing.
 final conversationMessagesProvider =
-    StreamProvider.family<List<Message>, String>(
-  (ref, conversationId) async* {
-    final system = await ref.watch(chatSystemProvider.future);
-    yield* system.messageRepository.watchConversation(conversationId);
-  },
+    StreamProvider.family<List<Message>, String>((ref, conversationId) async* {
+      final system = await ref.watch(chatSystemProvider.future);
+      yield* system.messageRepository.watchConversation(conversationId);
+    }, retry: _noRetry);
+
+/// This device's [DeviceId], derived once from [identityProvider].
+///
+/// UI code (Phase 2b) frequently needs to compare a persisted `Message`'s
+/// `senderId` (hex) against "is this mine" (e.g. to align a chat bubble
+/// right vs. left, or to only show a delivery tick on outgoing messages).
+/// `Identity.deviceId` re-derives its SHA-256 hash on every access (it's a
+/// plain getter, not cached) -- watching it directly from a widget's
+/// `build` would recompute that hash, and re-resolve a fresh `Future`, on
+/// every rebuild. `FutureProvider` caches its resolved value instead, so
+/// this resolves the hash exactly once per identity and every watcher
+/// after that reads the same cached [DeviceId].
+final myDeviceIdProvider = FutureProvider<DeviceId>(
+  (ref) async => (await ref.watch(identityProvider.future)).deviceId,
   retry: _noRetry,
 );
+
+/// A snapshot of the Nearby tab's data: every contact this device has ever
+/// learned of ([ContactStore.all]), plus which of those contacts currently
+/// sit on the other end of a live direct mesh link (the hex [DeviceId]s in
+/// [MeshRouter.directPeers]'s values).
+class NearbyState {
+  final List<Contact> contacts;
+  final Set<String> reachableContactIds;
+
+  const NearbyState({
+    required this.contacts,
+    required this.reachableContactIds,
+  });
+}
+
+/// Reactive view of the Nearby tab's data (see [NearbyState]) -- additive:
+/// neither the Phase 1/2 graph nor `lib/core` exposes a reactive "peer set
+/// changed" stream to watch directly. `MeshRouter.directPeers` is a plain
+/// synchronous getter and `ContactStore.all` is a plain synchronous list;
+/// neither notifies on change. The one reactive signal the graph does
+/// expose for "the physical link set changed" is `Transport.peerEvents` (a
+/// peer connected or disconnected), so this provider re-samples both
+/// `directPeers` and `contactStore.all` once immediately and again every
+/// time `peerEvents` fires -- without adding any new reactive primitive to
+/// `lib/core` itself.
+///
+/// This does not catch every possible moment `directPeers` changes (e.g. an
+/// ANNOUNCE round-trip completing well after its `peerEvents` connect, with
+/// no further transport event to trigger a re-sample), so the Nearby tab's
+/// "reachable" indicator is best-effort/eventually-consistent, not a hard
+/// real-time guarantee -- acceptable for a presence indicator.
+final nearbyStateProvider = StreamProvider<NearbyState>((ref) async* {
+  final system = await ref.watch(chatSystemProvider.future);
+  final transport = ref.watch(transportProvider);
+
+  NearbyState snapshot() => NearbyState(
+    contacts: system.contactStore.all,
+    reachableContactIds: system.router.directPeers.values
+        .map((d) => d.hex)
+        .toSet(),
+  );
+
+  yield snapshot();
+  yield* transport.peerEvents.map((_) => snapshot());
+}, retry: _noRetry);
