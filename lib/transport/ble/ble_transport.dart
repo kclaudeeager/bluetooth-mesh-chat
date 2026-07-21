@@ -65,6 +65,15 @@ import 'ble_peer.dart';
 /// arbitration (e.g. "the peer with the lexicographically smaller
 /// UUID is always central").
 ///
+/// ## Out-of-order connect/disconnect
+/// GATT setup ([_setUpCentralLink]: discover services, find TX/RX
+/// characteristics, subscribe to RX) is asynchronous and can still be in
+/// flight when a disconnect arrives for the same peer. `_centralConnecting`
+/// doubles as an in-flight marker for this: a disconnect clears it, and
+/// [_setUpCentralLink] checks it's still present right before declaring the
+/// peer connected, so a late-arriving success after an intervening
+/// disconnect is discarded instead of resurrecting a dead link.
+///
 /// ## MTU
 /// [mtuFor] must be synchronous per the [Transport] contract, but the
 /// plugin's own MTU queries ([CentralManager.getMaximumWriteLength],
@@ -359,6 +368,7 @@ class BleTransport implements Transport {
   ) {
     final peerId = BlePeer.idOf(args.peripheral);
     if (args.state == ConnectionState.connected) {
+      if (_centralPeers.containsKey(peerId)) return; // already fully linked
       unawaited(_setUpCentralLink(args.peripheral, peerId));
       return;
     }
@@ -397,6 +407,12 @@ class BleTransport implements Transport {
         state: true,
       );
 
+      if (!_centralConnecting.contains(peerId)) {
+        // A disconnect arrived (and cleared _centralConnecting) while this
+        // GATT setup was still in flight; abandon rather than reporting a
+        // peer that already went away.
+        return;
+      }
       _centralTxCharacteristics[peerId] = txCharacteristic;
       _centralPeers[peerId] = peripheral;
       _centralConnecting.remove(peerId);
