@@ -198,18 +198,33 @@ class ChatService {
     if (p.recipientId != selfId) return; // not addressed to me
     if (p.flags & PacketFlags.encrypted == 0) return; // not an encrypted DM
 
-    final Uint8List plaintext;
+    final String plaintextBody;
     try {
-      plaintext = await crypto.decrypt(
+      final plaintext = await crypto.decrypt(
         myX25519KeyPair: identity.x25519KeyPair,
         box: p.payload,
         aad: CryptoBox.aadFor(p),
       );
+      plaintextBody = utf8.decode(plaintext);
     } on SecretBoxAuthenticationError catch (e) {
       // Wrong recipient, tampered header/ciphertext, or AAD mismatch: drop
       // silently, per spec — this is not necessarily an attack (could be a
       // stray packet), so no error surfaces to the user.
       developer.log('ChatService: DM decryption failed, dropping: $e',
+          name: 'ChatService');
+      return;
+    } on ArgumentError catch (e) {
+      // Malformed box (e.g. shorter than CryptoBox.minBoxLength — a
+      // truncated payload from a known contact, or line noise): same quiet
+      // drop as a failed decrypt. Scoped to this decrypt call only, so a
+      // genuine programming-error ArgumentError elsewhere is unaffected.
+      developer.log('ChatService: malformed DM box, dropping: $e',
+          name: 'ChatService');
+      return;
+    } on FormatException catch (e) {
+      // Decrypted, but the plaintext isn't valid UTF-8 — treat as malformed
+      // rather than crash/surface an error.
+      developer.log('ChatService: DM plaintext not valid UTF-8, dropping: $e',
           name: 'ChatService');
       return;
     }
@@ -220,7 +235,7 @@ class ChatService {
       conversationId: convo.id,
       senderId: p.senderId.hex,
       kind: 'text',
-      body: utf8.decode(plaintext),
+      body: plaintextBody,
       createdAt: p.timestamp * 1000, // Packet.timestamp is unix seconds
     );
     if (persisted == null) return; // replay: already had this messageId

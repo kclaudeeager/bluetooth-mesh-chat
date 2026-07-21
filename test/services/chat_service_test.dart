@@ -137,14 +137,14 @@ void main() {
 
       final aId = await a.id;
       final bId = await b.id;
-      await a.chat.sendDm(bId, 'hi');
+      await a.chat.sendDm(bId, 'the eagle lands at midnight');
       await settle(30);
 
       // B decrypted and persisted the plaintext.
       final bConvo = await b.messages.ensureDm(aId);
       final bRows = await b.messagesIn(bConvo.id);
       expect(bRows, hasLength(1));
-      expect(bRows.single.body, 'hi');
+      expect(bRows.single.body, 'the eagle lands at midnight');
       expect(bRows.single.status, 'received');
 
       // A's outgoing message reached 'delivered' (the DELIVERED receipt
@@ -156,7 +156,9 @@ void main() {
       expect(aRows.single.status, 'delivered');
       expect(aRows.single.id, bRows.single.id);
 
-      // The wire never carries the plaintext "hi" bytes.
+      // The wire never carries the plaintext "the eagle lands at midnight"
+      // bytes. A long, distinctive needle (vs. a short one like "hi") rules
+      // out a coincidental match inside random ciphertext.
       final reassembler = Reassembler();
       const codec = PacketCodec();
       final plaintextOnWire = tapFrames.any((f) {
@@ -164,7 +166,8 @@ void main() {
         if (full == null) return false;
         final decoded = codec.decode(full);
         if (decoded.type != PacketType.message) return false;
-        return _containsBytes(decoded.payload, utf8.encode('hi'));
+        return _containsBytes(
+            decoded.payload, utf8.encode('the eagle lands at midnight'));
       });
       expect(plaintextOnWire, isFalse);
     });
@@ -255,6 +258,58 @@ void main() {
       // plaintext anywhere.
       final rAll = await r.db.select(r.db.messages).get();
       expect(rAll.any((m) => m.body == 'a secret only for bob'), isFalse);
+    });
+  });
+
+  group('ChatService: malformed inbound DM', () {
+    test(
+        'a message packet from a known, announce-verified sender with the '
+        'encrypted flag set but a truncated (too-short) payload is quietly '
+        'dropped: no persist, no receipt, no exception escapes', () async {
+      final net = InMemoryNetwork();
+      final a = await ChatNode.create(net, 'A');
+      final b = await ChatNode.create(net, 'B');
+
+      // Tap B's own outbound fan-out, to prove B never sends a DELIVERED
+      // receipt for this malformed packet.
+      final tap = net.node('TAP');
+      final tapFrames = <InboundFrame>[];
+      tap.inbound.listen(tapFrames.add);
+      net.link('A', 'B');
+      net.link('B', 'TAP');
+      await settle(); // mutual ANNOUNCE: A is a verified contact of B
+
+      final aId = await a.id;
+      final bId = await b.id;
+
+      // A — a real, announce-verified contact of B — sends a `message`
+      // packet with the encrypted flag set but a payload far shorter than
+      // `CryptoBox.minBoxLength`, as if truncated in transit. This must
+      // reach `CryptoBox.decrypt`, which throws `ArgumentError` rather than
+      // `SecretBoxAuthenticationError` for a too-short box.
+      await a.router.sendPacket(
+        type: PacketType.message,
+        recipient: bId,
+        payload: Uint8List(10),
+        flags: PacketFlags.encrypted,
+      );
+      await settle(20);
+
+      // B persisted nothing for this malformed DM.
+      final bConvo = await b.messages.ensureDm(aId);
+      final bRows = await b.messagesIn(bConvo.id);
+      expect(bRows, isEmpty);
+
+      // B sent no DELIVERED receipt back (and the settle()/await above
+      // completing at all proves no exception escaped ChatService).
+      final reassembler = Reassembler();
+      const codec = PacketCodec();
+      final sawReceipt = tapFrames.any((f) {
+        final full = reassembler.accept(f.from, f.bytes);
+        if (full == null) return false;
+        return codec.decode(full).type == PacketType.delivered;
+      });
+      expect(sawReceipt, isFalse);
     });
   });
 
