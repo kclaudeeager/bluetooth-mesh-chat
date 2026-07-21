@@ -53,7 +53,7 @@ class MeshRouter {
         // bypasses the freshness window, still can't be replayed after
         // delivery.
         _dedup = dedup ?? DedupCache(expiry: const Duration(hours: 24)),
-        _forwardQueue = forwardQueue ?? ForwardQueue(),
+        _forwardQueue = forwardQueue ?? InMemoryForwardQueue(),
         _clock = clock ?? DateTime.now {
     _builder = PacketBuilder(identity, maxTtl: maxTtl, clock: epochClock);
     _reassembler = Reassembler(clock: clock);

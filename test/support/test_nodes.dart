@@ -26,7 +26,7 @@ class Node {
     final router = MeshRouter(
       identity: identity,
       transport: net.node(name),
-      contacts: ContactStore(),
+      contacts: InMemoryContactStore(),
       maxTtl: maxTtl,
       epochClock: epochClock,
       forwardQueue: forwardQueue,

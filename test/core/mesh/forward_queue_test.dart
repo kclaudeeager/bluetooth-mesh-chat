@@ -12,7 +12,7 @@ void main() {
 
   test('takeFor returns FIFO entries for that recipient only, and removes them',
       () {
-    final q = ForwardQueue();
+    final q = InMemoryForwardQueue();
     q.enqueue(carol, blob(3, 1));
     q.enqueue(dave, blob(3, 2));
     q.enqueue(carol, blob(3, 3));
@@ -27,7 +27,7 @@ void main() {
 
   test('expired entries are not delivered', () {
     var now = DateTime.utc(2026, 1, 1);
-    final q = ForwardQueue(
+    final q = InMemoryForwardQueue(
         expiry: const Duration(hours: 24), clock: () => now);
     q.enqueue(carol, blob(3, 1));
     now = now.add(const Duration(hours: 25));
@@ -35,7 +35,7 @@ void main() {
   });
 
   test('byte cap evicts oldest first', () {
-    final q = ForwardQueue(maxBytes: 250);
+    final q = InMemoryForwardQueue(maxBytes: 250);
     q.enqueue(carol, blob(100, 1));
     q.enqueue(carol, blob(100, 2));
     q.enqueue(carol, blob(100, 3)); // 300 > 250 → evict oldest
