@@ -249,6 +249,29 @@ final contactStoreProvider = FutureProvider<ContactStore>(
   retry: _noRetry,
 );
 
+/// Reactive per-contact verification state (spec §5 QR verify/key-change),
+/// for the Contact Detail screen (Phase 2b Task 5).
+///
+/// [ContactStore] itself has no notion of "verified"/"key changed" -- those
+/// columns are additive, read through [DriftContactStore.watchVerification]
+/// (not part of the [ContactStore] interface, since that interface must
+/// stay synchronous for `MeshRouter`). If [chatSystemProvider] somehow ends
+/// up wired with a non-[DriftContactStore] contact store (never true in the
+/// real app; only a hard-coded [InMemoryContactStore] elsewhere would do
+/// that), this yields `null` rather than throwing, so a test/host that
+/// swaps the contact store entirely just sees "no verification data" instead
+/// of a crash.
+final contactVerificationProvider =
+    StreamProvider.family<ContactVerification?, DeviceId>((ref, id) async* {
+  final system = await ref.watch(chatSystemProvider.future);
+  final store = system.contactStore;
+  if (store is! DriftContactStore) {
+    yield null;
+    return;
+  }
+  yield* store.watchVerification(id);
+}, retry: _noRetry);
+
 /// Convenience projection of [chatSystemProvider] for UI code that only
 /// needs the forward queue.
 final forwardQueueProvider = FutureProvider<ForwardQueue>(

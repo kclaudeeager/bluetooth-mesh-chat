@@ -6,6 +6,7 @@ import '../../core/identity/device_id.dart';
 import '../../core/mesh/contact_store.dart' show Contact, ContactStore;
 import '../../data/app_database.dart' hide Contact;
 import '../chat/chat_screen.dart';
+import '../contacts/contact_detail_screen.dart';
 import '../widgets/delivery_tick.dart';
 
 /// The app's home screen, shown once identity is loaded and onboarding is
@@ -202,6 +203,20 @@ class _NearbyTab extends ConsumerWidget {
     );
   }
 
+  /// A minimal entry point into fingerprint verification (Phase 2b Task
+  /// 5): long-press a known contact to open [ContactDetailScreen], without
+  /// disturbing the tap-to-chat gesture already wired to this tile.
+  void _openContactDetail(BuildContext context, Contact contact) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ContactDetailScreen(
+          contactId: contact.id,
+          displayName: contact.displayName,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final nearbyAsync = ref.watch(nearbyStateProvider);
@@ -257,6 +272,7 @@ class _NearbyTab extends ConsumerWidget {
                         : Theme.of(context).colorScheme.outlineVariant,
                   ),
                   onTap: () => _openDm(context, ref, contact),
+                  onLongPress: () => _openContactDetail(context, contact),
                 ),
               ),
           ],
