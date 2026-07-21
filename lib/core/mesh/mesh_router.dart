@@ -11,6 +11,7 @@ import '../protocol/packet_codec.dart';
 import '../transport/transport.dart';
 import 'contact_store.dart';
 import 'dedup_cache.dart';
+import 'forward_queue.dart';
 import 'token_bucket.dart';
 
 /// Flooding mesh router (spec §8): verify → dedup → deliver → relay.
@@ -19,6 +20,7 @@ class MeshRouter {
   final Transport transport;
   final ContactStore _contacts;
   final DedupCache _dedup;
+  final ForwardQueue _forwardQueue;
   final int maxTtl;
   final Duration timestampWindow;
   final DateTime Function() _clock;
@@ -42,11 +44,13 @@ class MeshRouter {
     required ContactStore contacts,
     this.maxTtl = 7,
     DedupCache? dedup,
+    ForwardQueue? forwardQueue,
     DateTime Function()? clock,
     int Function()? epochClock,
     this.timestampWindow = const Duration(minutes: 15),
   })  : _contacts = contacts,
         _dedup = dedup ?? DedupCache(),
+        _forwardQueue = forwardQueue ?? ForwardQueue(),
         _clock = clock ?? DateTime.now {
     _builder = PacketBuilder(identity, maxTtl: maxTtl, clock: epochClock);
     _reassembler = Reassembler(clock: clock);
@@ -87,6 +91,7 @@ class MeshRouter {
         type: type, recipient: recipient, payload: payload, flags: flags);
     _dedup.checkAndAdd(p.messageId); // never re-process own packet
     await _fanOut(_codec.encode(p));
+    _maybeStore(p);
     return p;
   }
 
@@ -150,6 +155,7 @@ class MeshRouter {
     }
     if (!forMe) {
       await _maybeRelay(p, f.from); // unknown-sender packets relay too (§8)
+      _maybeStore(p);
     }
   }
 
@@ -169,6 +175,9 @@ class MeshRouter {
     if (p.ttl == maxTtl) {
       // Unrelayed → the announcing device is on the other end of this link.
       _directPeers[from] = p.senderId;
+      for (final bytes in _forwardQueue.takeFor(p.senderId)) {
+        unawaited(_sendTo(from, bytes));
+      }
       if (isFirstContact) {
         unawaited(announce(to: from)); // let them learn us too
       }
@@ -180,6 +189,15 @@ class MeshRouter {
     if (p.flags & PacketFlags.storedForward != 0) return true;
     final now = _clock().millisecondsSinceEpoch ~/ 1000;
     return (now - p.timestamp).abs() <= timestampWindow.inSeconds;
+  }
+
+  /// Store-and-forward (spec §8, deliver-on-encounter): queue a DM when its
+  /// recipient is a known contact but not on the other end of any live link.
+  void _maybeStore(Packet p) {
+    if (p.type != PacketType.message) return;
+    if (_contacts.byId(p.recipientId) == null) return;
+    if (_directPeers.containsValue(p.recipientId)) return;
+    _forwardQueue.enqueue(p.recipientId, _codec.encode(p));
   }
 
   Future<void> _maybeRelay(Packet p, PeerId arrivedFrom) async {

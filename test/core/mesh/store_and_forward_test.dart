@@ -1,0 +1,68 @@
+import 'dart:typed_data';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:bluetooth_chat/core/mesh/forward_queue.dart';
+import 'package:bluetooth_chat/core/protocol/packet.dart';
+import '../../support/in_memory_network.dart';
+import '../../support/test_nodes.dart';
+
+void main() {
+  test('relay stores DM for offline contact and delivers on reconnect',
+      () async {
+    final net = InMemoryNetwork();
+    final a = await Node.create(net, 'A', forwardQueue: ForwardQueue());
+    final bQueue = ForwardQueue();
+    // ignore: unused_local_variable
+    final b = await Node.create(net, 'B', forwardQueue: bQueue);
+    final c = await Node.create(net, 'C', forwardQueue: ForwardQueue());
+
+    // Everyone meets everyone (announces flood the line A-B-C).
+    net.link('A', 'B');
+    net.link('B', 'C');
+    await settle(24);
+
+    // C drops off the mesh.
+    net.unlink('B', 'C');
+    await settle();
+
+    // A DMs C: flood reaches B; B knows C but can't reach it → queue.
+    await a.router.sendPacket(
+      type: PacketType.message,
+      recipient: await c.identity.deviceId,
+      payload: Uint8List.fromList([77]),
+    );
+    await settle();
+    expect(c.delivered, isEmpty);
+    expect(bQueue.totalBytes, greaterThan(0));
+
+    // C reconnects to B → announces → B flushes the queue.
+    net.link('B', 'C');
+    await settle(24);
+    expect(c.delivered.single.payload, [77]);
+    expect(bQueue.totalBytes, 0);
+  });
+
+  test('sender itself queues when it has no path at send time', () async {
+    final net = InMemoryNetwork();
+    final aQueue = ForwardQueue();
+    final a = await Node.create(net, 'A', forwardQueue: aQueue);
+    final b = await Node.create(net, 'B', forwardQueue: ForwardQueue());
+
+    net.link('A', 'B');
+    await settle(24); // A and B know each other
+    net.unlink('A', 'B');
+    await settle();
+
+    await a.router.sendPacket(
+      type: PacketType.message,
+      recipient: await b.identity.deviceId,
+      payload: Uint8List.fromList([88]),
+    );
+    await settle();
+    expect(b.delivered, isEmpty);
+    expect(aQueue.totalBytes, greaterThan(0));
+
+    net.link('A', 'B');
+    await settle(24);
+    expect(b.delivered.single.payload, [88]);
+  });
+}
