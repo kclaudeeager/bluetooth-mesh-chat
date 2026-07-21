@@ -95,20 +95,27 @@ class MessageRepository {
         .getSingle();
   }
 
-  /// Inserts a new outgoing message with a freshly generated id and status
-  /// `'sending'`, timestamped with [_clock]. Returns the persisted row.
+  /// Inserts a new outgoing message with status `'sending'`, timestamped
+  /// with [_clock]. Returns the persisted row.
+  ///
+  /// [id] is optional (additive): if omitted, a fresh random id is
+  /// generated as before. `ChatService` passes the wire packet's
+  /// `messageId` (hex) explicitly here, so the outgoing `Message.id`
+  /// equals the id a later DELIVERED receipt will reference — see
+  /// `ChatService.sendDm` for why that correlation matters.
   Future<Message> appendOutgoing({
     required String conversationId,
     required String senderId,
     required String kind,
     String? body,
     String? fileId,
+    String? id,
   }) async {
-    final id = _newMessageId();
+    final resolvedId = id ?? _newMessageId();
     final createdAt = _clock();
     await _db.into(_db.messages).insert(
           MessagesCompanion.insert(
-            id: id,
+            id: resolvedId,
             conversationId: conversationId,
             senderId: senderId,
             kind: kind,
@@ -118,7 +125,7 @@ class MessageRepository {
             createdAt: createdAt,
           ),
         );
-    return (_db.select(_db.messages)..where((t) => t.id.equals(id)))
+    return (_db.select(_db.messages)..where((t) => t.id.equals(resolvedId)))
         .getSingle();
   }
 

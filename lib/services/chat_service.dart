@@ -1,0 +1,261 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:developer' as developer;
+import 'dart:typed_data';
+
+import 'package:cryptography/cryptography.dart' show SecretBoxAuthenticationError;
+
+import '../core/crypto/crypto_box.dart';
+import '../core/crypto/random_bytes.dart';
+import '../core/identity/device_id.dart';
+import '../core/identity/identity.dart';
+import '../core/mesh/contact_store.dart';
+import '../core/mesh/mesh_router.dart';
+import '../core/protocol/packet.dart';
+import '../data/message_repository.dart';
+
+/// Wires Phase 1's `CryptoBox` E2E encryption into the live message flow
+/// over a `MeshRouter`: encrypted DMs with delivery receipts, and a signed
+/// (not encrypted) "Nearby" broadcast channel. Persists everything through
+/// `MessageRepository`.
+///
+/// ## The AAD problem and how encrypt/decrypt are made to match
+///
+/// `CryptoBox.aadFor(Packet)` binds the sealed box to
+/// `messageId(8) ‖ senderId(8) ‖ recipientId(8) ‖ timestampLE(4)` (spec §7).
+/// But encryption must happen *before* `router.sendPacket` builds the
+/// `Packet` — and `messageId`/`timestamp` are normally generated inside
+/// `PacketBuilder`. This class resolves the ordering problem, not the AAD
+/// definition (which is untouched): it generates `messageId`/`timestamp`
+/// itself, computes the AAD from those exact values via the new
+/// `CryptoBox.aad(...)` field-based builder, encrypts, and then passes the
+/// SAME `messageId`/`timestamp` through to `MeshRouter.sendPacket` (which
+/// threads them into `PacketBuilder.build`, additive optional params that
+/// default to "generate as before" for every other caller). The `Packet`
+/// that is actually put on the wire therefore has exactly the header
+/// fields the AAD was computed from, so the receiver's
+/// `CryptoBox.aadFor(receivedPacket)` reproduces the identical 28 bytes and
+/// decryption succeeds. See `test/services/chat_service_test.dart` for the
+/// round-trip proof and a tampered-header failure case.
+///
+/// ## Message id correlation for DELIVERED receipts
+///
+/// The persisted `Message.id` for an outgoing DM is set to the *hex of the
+/// wire packet's `messageId`* (via `MessageRepository.appendOutgoing`'s
+/// additive `id` param), and an incoming DM is persisted under
+/// `messageId.hex` too (`appendIncoming`'s `messageId` param is exactly
+/// that hex string). A DELIVERED receipt's payload is the original
+/// packet's raw `messageId` bytes, so `markStatus(hex(payload), 'delivered')`
+/// on the sender always finds the right row.
+class ChatService {
+  final Identity identity;
+  final MeshRouter router;
+  final ContactStore contacts;
+  final MessageRepository messages;
+  final CryptoBox crypto;
+  final int Function() _clock;
+
+  DeviceId? _selfId;
+  StreamSubscription<Packet>? _sub;
+
+  /// [clock] returns unix-epoch **seconds** (matching `Packet.timestamp`'s
+  /// unit and `PacketBuilder`'s default clock) — defaults to wall-clock
+  /// time. Tests may inject a deterministic clock.
+  ChatService({
+    required this.identity,
+    required this.router,
+    required this.contacts,
+    required this.messages,
+    CryptoBox? crypto,
+    int Function()? clock,
+  })  : crypto = crypto ?? CryptoBox(),
+        _clock = clock ?? _wallClockSeconds;
+
+  static int _wallClockSeconds() =>
+      DateTime.now().millisecondsSinceEpoch ~/ 1000;
+
+  Future<DeviceId> _self() async => _selfId ??= await identity.deviceId;
+
+  /// Subscribes to `router.delivered` and starts routing packets to their
+  /// handlers. Must be called once before `sendDm`/`sendNearby` are relied
+  /// upon to receive replies (sending itself doesn't require `start()`,
+  /// but nothing will process replies/receipts without it).
+  Future<void> start() async {
+    await _self();
+    _sub = router.delivered.listen((p) {
+      unawaited(_onDelivered(p));
+    });
+  }
+
+  Future<void> stop() async {
+    await _sub?.cancel();
+    _sub = null;
+  }
+
+  /// Sends an E2E-encrypted DM to [to]. Persists an outgoing message
+  /// (status `sending`) immediately so the UI can show it right away, then
+  /// encrypts and sends over the mesh, then marks it `sent`.
+  ///
+  /// If [to]'s X25519 key isn't known yet (no verified ANNOUNCE has been
+  /// seen from them), the message is marked `failed` and nothing is sent —
+  /// there is no plaintext fallback and no automatic retry queue for this
+  /// case. Recovery is: the contact's ANNOUNCE arrives later (learned
+  /// automatically by `MeshRouter`), and the user retries by calling
+  /// `sendDm` again.
+  Future<void> sendDm(DeviceId to, String text) async {
+    final selfId = await _self();
+    final convo = await messages.ensureDm(to);
+    final mid = randomBytes(8);
+    final msg = await messages.appendOutgoing(
+      conversationId: convo.id,
+      senderId: selfId.hex,
+      kind: 'text',
+      body: text,
+      id: _hexOf(mid),
+    );
+
+    final recipientX25519 = contacts.x25519For(to);
+    if (recipientX25519 == null) {
+      await messages.markStatus(msg.id, 'failed');
+      return;
+    }
+
+    final ts = _clock();
+    final aad = CryptoBox.aad(
+      messageId: mid,
+      senderId: selfId,
+      recipientId: to,
+      timestamp: ts,
+    );
+    final sealed = await crypto.encryptFor(
+      recipientX25519PublicKey: recipientX25519,
+      plaintext: Uint8List.fromList(utf8.encode(text)),
+      aad: aad,
+    );
+    await router.sendPacket(
+      type: PacketType.message,
+      recipient: to,
+      payload: sealed,
+      flags: PacketFlags.encrypted,
+      messageId: mid,
+      timestamp: ts,
+    );
+    await messages.markStatus(msg.id, 'sent');
+  }
+
+  /// Sends [text] to the shared Nearby broadcast channel. Signed (via
+  /// `MeshRouter`/`PacketBuilder`'s normal packet signing) but NOT
+  /// encrypted — Nearby is a public local channel, not a DM.
+  Future<void> sendNearby(String text) async {
+    final selfId = await _self();
+    final convo = await messages.ensureNearby();
+    final mid = randomBytes(8);
+    final ts = _clock();
+    final msg = await messages.appendOutgoing(
+      conversationId: convo.id,
+      senderId: selfId.hex,
+      kind: 'text',
+      body: text,
+      id: _hexOf(mid),
+    );
+    await router.sendPacket(
+      type: PacketType.broadcast,
+      recipient: DeviceId.broadcast,
+      payload: Uint8List.fromList(utf8.encode(text)),
+      messageId: mid,
+      timestamp: ts,
+    );
+    await messages.markStatus(msg.id, 'sent');
+  }
+
+  Future<void> _onDelivered(Packet p) async {
+    try {
+      switch (p.type) {
+        case PacketType.message:
+          await _onMessage(p);
+          break;
+        case PacketType.delivered:
+          await _onReceipt(p);
+          break;
+        case PacketType.broadcast:
+          await _onBroadcast(p);
+          break;
+        default:
+          break; // announce/file*/fragment: not this service's concern
+      }
+    } catch (e, st) {
+      developer.log('ChatService: error handling delivered packet: $e',
+          name: 'ChatService', error: e, stackTrace: st);
+    }
+  }
+
+  Future<void> _onMessage(Packet p) async {
+    final selfId = await _self();
+    if (p.recipientId != selfId) return; // not addressed to me
+    if (p.flags & PacketFlags.encrypted == 0) return; // not an encrypted DM
+
+    final Uint8List plaintext;
+    try {
+      plaintext = await crypto.decrypt(
+        myX25519KeyPair: identity.x25519KeyPair,
+        box: p.payload,
+        aad: CryptoBox.aadFor(p),
+      );
+    } on SecretBoxAuthenticationError catch (e) {
+      // Wrong recipient, tampered header/ciphertext, or AAD mismatch: drop
+      // silently, per spec — this is not necessarily an attack (could be a
+      // stray packet), so no error surfaces to the user.
+      developer.log('ChatService: DM decryption failed, dropping: $e',
+          name: 'ChatService');
+      return;
+    }
+
+    final convo = await messages.ensureDm(p.senderId);
+    final persisted = await messages.appendIncoming(
+      messageId: _hexOf(p.messageId),
+      conversationId: convo.id,
+      senderId: p.senderId.hex,
+      kind: 'text',
+      body: utf8.decode(plaintext),
+      createdAt: p.timestamp * 1000, // Packet.timestamp is unix seconds
+    );
+    if (persisted == null) return; // replay: already had this messageId
+
+    // Ack so the sender can mark its copy delivered. The payload IS the
+    // original messageId bytes so the sender's markStatus targets the
+    // right row.
+    await router.sendPacket(
+      type: PacketType.delivered,
+      recipient: p.senderId,
+      payload: p.messageId,
+    );
+  }
+
+  Future<void> _onReceipt(Packet p) async {
+    final selfId = await _self();
+    if (p.recipientId != selfId) return;
+    if (p.payload.length != 8) return; // malformed receipt, ignore
+    await messages.markStatus(_hexOf(p.payload), 'delivered');
+  }
+
+  Future<void> _onBroadcast(Packet p) async {
+    final convo = await messages.ensureNearby();
+    final String body;
+    try {
+      body = utf8.decode(p.payload);
+    } on FormatException {
+      return; // not valid text, ignore
+    }
+    await messages.appendIncoming(
+      messageId: _hexOf(p.messageId),
+      conversationId: convo.id,
+      senderId: p.senderId.hex,
+      kind: 'text',
+      body: body,
+      createdAt: p.timestamp * 1000,
+    );
+  }
+
+  static String _hexOf(Uint8List bytes) =>
+      bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+}

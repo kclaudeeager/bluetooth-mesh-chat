@@ -1,0 +1,410 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:bluetooth_chat/core/crypto/crypto_box.dart';
+import 'package:bluetooth_chat/core/crypto/random_bytes.dart';
+import 'package:bluetooth_chat/core/identity/device_id.dart';
+import 'package:bluetooth_chat/core/identity/identity.dart';
+import 'package:bluetooth_chat/core/mesh/contact_store.dart';
+import 'package:bluetooth_chat/core/mesh/mesh_router.dart';
+import 'package:bluetooth_chat/core/protocol/announce_payload.dart';
+import 'package:bluetooth_chat/core/protocol/fragmenter.dart';
+import 'package:bluetooth_chat/core/protocol/packet.dart';
+import 'package:bluetooth_chat/core/protocol/packet_builder.dart';
+import 'package:bluetooth_chat/core/protocol/packet_codec.dart';
+import 'package:bluetooth_chat/data/app_database.dart';
+import 'package:bluetooth_chat/data/message_repository.dart';
+import 'package:bluetooth_chat/services/chat_service.dart';
+import 'package:drift/drift.dart' show driftRuntimeOptions;
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../support/in_memory_network.dart';
+import '../support/test_nodes.dart' show settle;
+
+/// One full app node for ChatService tests: identity + MeshRouter (over
+/// InMemoryNetwork) + an in-memory drift AppDatabase/MessageRepository +
+/// a ChatService wired to all of it. Extends the Phase 1 `test_nodes.dart`
+/// `Node` pattern with the Phase 2 persistence/crypto layers.
+class ChatNode {
+  final Identity identity;
+  final MeshRouter router;
+  final ContactStore contacts;
+  final AppDatabase db;
+  final MessageRepository messages;
+  final ChatService chat;
+
+  ChatNode._(
+    this.identity,
+    this.router,
+    this.contacts,
+    this.db,
+    this.messages,
+    this.chat,
+  );
+
+  static Future<ChatNode> create(
+    InMemoryNetwork net,
+    String name, {
+    int Function()? epochClock,
+    int Function()? chatClock,
+  }) async {
+    final identity = await Identity.generate(displayName: name);
+    final contacts = InMemoryContactStore();
+    final router = MeshRouter(
+      identity: identity,
+      transport: net.node(name),
+      contacts: contacts,
+      epochClock: epochClock,
+    );
+    await router.start();
+    final db = AppDatabase(NativeDatabase.memory());
+    final messages = MessageRepository(db);
+    final chat = ChatService(
+      identity: identity,
+      router: router,
+      contacts: contacts,
+      messages: messages,
+      clock: chatClock,
+    );
+    await chat.start();
+    return ChatNode._(identity, router, contacts, db, messages, chat);
+  }
+
+  Future<DeviceId> get id => identity.deviceId;
+
+  Future<List<Message>> messagesIn(String conversationId) => (db.select(
+        db.messages,
+      )..where((t) => t.conversationId.equals(conversationId)))
+          .get();
+}
+
+/// True if [needle] appears contiguously anywhere in [haystack] — used to
+/// prove a wire frame does NOT contain the DM plaintext, without relying on
+/// (possibly misleading) UTF-8 decoding of encrypted bytes.
+bool _containsBytes(Uint8List haystack, List<int> needle) {
+  for (var i = 0; i + needle.length <= haystack.length; i++) {
+    var match = true;
+    for (var j = 0; j < needle.length; j++) {
+      if (haystack[i + j] != needle[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return true;
+  }
+  return false;
+}
+
+void main() {
+  setUpAll(() {
+    // Every test in this file deliberately opens several independent
+    // in-memory AppDatabases (one per simulated node/session) — that's the
+    // expected, safe pattern here (each has its own NativeDatabase.memory()
+    // executor), so silence drift's "opened twice" heuristic warning.
+    driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
+  });
+
+  group('ChatService: encrypted DM round-trip', () {
+    test(
+        'A.sendDm(B) decrypts+persists on B, A goes sending -> sent -> '
+        'delivered via the receipt, and the wire frame is never plaintext',
+        () async {
+      final net = InMemoryNetwork();
+      final a = await ChatNode.create(net, 'A');
+      final b = await ChatNode.create(net, 'B');
+
+      // MeshRouter floods to every connected peer, so A's DM to B is also
+      // fanned out to this raw tap (which never "delivers" it locally,
+      // being unaddressed) — letting us inspect the literal wire bytes.
+      final tap = net.node('TAP');
+      final tapFrames = <InboundFrame>[];
+      tap.inbound.listen(tapFrames.add);
+      net.link('A', 'B');
+      net.link('A', 'TAP');
+      await settle();
+
+      final aId = await a.id;
+      final bId = await b.id;
+      await a.chat.sendDm(bId, 'hi');
+      await settle(30);
+
+      // B decrypted and persisted the plaintext.
+      final bConvo = await b.messages.ensureDm(aId);
+      final bRows = await b.messagesIn(bConvo.id);
+      expect(bRows, hasLength(1));
+      expect(bRows.single.body, 'hi');
+      expect(bRows.single.status, 'received');
+
+      // A's outgoing message reached 'delivered' (the DELIVERED receipt
+      // round-tripped back), and its Message.id is the wire messageId hex
+      // — the same id B's row is stored under, proving the correlation.
+      final aConvo = await a.messages.ensureDm(bId);
+      final aRows = await a.messagesIn(aConvo.id);
+      expect(aRows, hasLength(1));
+      expect(aRows.single.status, 'delivered');
+      expect(aRows.single.id, bRows.single.id);
+
+      // The wire never carries the plaintext "hi" bytes.
+      final reassembler = Reassembler();
+      const codec = PacketCodec();
+      final plaintextOnWire = tapFrames.any((f) {
+        final full = reassembler.accept('A', f.bytes);
+        if (full == null) return false;
+        final decoded = codec.decode(full);
+        if (decoded.type != PacketType.message) return false;
+        return _containsBytes(decoded.payload, utf8.encode('hi'));
+      });
+      expect(plaintextOnWire, isFalse);
+    });
+
+    test('tampered header AAD causes decryption to fail (round-trip proof '
+        'of AAD binding)', () async {
+      // Direct CryptoBox-level proof (not routed through ChatService) that
+      // aad/aadFor produce the SAME bytes on both sides only when the
+      // packet header is untouched, and that any tamper breaks it.
+      final alice = await Identity.generate(displayName: 'Alice');
+      final bob = await Identity.generate(displayName: 'Bob');
+      final aliceId = await alice.deviceId;
+      final bobId = await bob.deviceId;
+      final mid = randomBytes(8);
+      const ts = 1750000000;
+
+      final aad = CryptoBox.aad(
+        messageId: mid,
+        senderId: aliceId,
+        recipientId: bobId,
+        timestamp: ts,
+      );
+      final sealed = await CryptoBox().encryptFor(
+        recipientX25519PublicKey: await bob.x25519PublicBytes,
+        plaintext: Uint8List.fromList(utf8.encode('hi bob')),
+        aad: aad,
+      );
+      final packet = await PacketBuilder(alice).build(
+        type: PacketType.message,
+        recipient: bobId,
+        payload: sealed,
+        flags: PacketFlags.encrypted,
+        messageId: mid,
+        timestamp: ts,
+      );
+
+      // Correct round-trip: aadFor(packet) reproduces the exact AAD used
+      // to encrypt, since sendPacket/build were pinned to the same mid/ts.
+      final opened = await CryptoBox().decrypt(
+        myX25519KeyPair: bob.x25519KeyPair,
+        box: sealed,
+        aad: CryptoBox.aadFor(packet),
+      );
+      expect(utf8.decode(opened), 'hi bob');
+
+      // Tampered header (a relay flipping the timestamp, say): aadFor now
+      // differs from what was encrypted, and decryption fails.
+      final tamperedAad = CryptoBox.aad(
+        messageId: packet.messageId,
+        senderId: packet.senderId,
+        recipientId: packet.recipientId,
+        timestamp: packet.timestamp + 1, // header tampered
+      );
+      expect(
+        () => CryptoBox().decrypt(
+          myX25519KeyPair: bob.x25519KeyPair,
+          box: sealed,
+          aad: tamperedAad,
+        ),
+        throwsA(isA<Object>()), // SecretBoxAuthenticationError
+      );
+    });
+  });
+
+  group('ChatService: relay cannot read DM plaintext', () {
+    test('A-R-B line: R relays the DM but never decrypts or persists its '
+        'plaintext', () async {
+      final net = InMemoryNetwork();
+      final a = await ChatNode.create(net, 'A');
+      final r = await ChatNode.create(net, 'R');
+      final b = await ChatNode.create(net, 'B');
+      net.link('A', 'R');
+      net.link('R', 'B');
+      await settle();
+
+      final aId = await a.id;
+      final bId = await b.id;
+      await a.chat.sendDm(bId, 'a secret only for bob');
+      await settle(40);
+
+      final bConvo = await b.messages.ensureDm(aId);
+      final bRows = await b.messagesIn(bConvo.id);
+      expect(bRows.single.body, 'a secret only for bob');
+
+      // R relayed the packet (it's not the recipient, so MeshRouter never
+      // even puts it on R's `delivered` stream — R's ChatService never
+      // attempts decryption). Its own message store has no trace of the
+      // plaintext anywhere.
+      final rAll = await r.db.select(r.db.messages).get();
+      expect(rAll.any((m) => m.body == 'a secret only for bob'), isFalse);
+    });
+  });
+
+  group('ChatService: Nearby broadcast', () {
+    test('sendNearby reaches peers, is stored in the Nearby conversation, '
+        'and is signed but NOT encrypted', () async {
+      final net = InMemoryNetwork();
+      final a = await ChatNode.create(net, 'A');
+      final b = await ChatNode.create(net, 'B');
+
+      final tap = net.node('TAP');
+      final tapFrames = <InboundFrame>[];
+      tap.inbound.listen(tapFrames.add);
+      net.link('A', 'B');
+      net.link('A', 'TAP');
+      await settle();
+
+      await a.chat.sendNearby('hello all');
+      await settle(20);
+
+      final bNearby = await b.messages.ensureNearby();
+      final bRows = await b.messagesIn(bNearby.id);
+      expect(bRows, hasLength(1));
+      expect(bRows.single.body, 'hello all');
+
+      final aNearby = await a.messages.ensureNearby();
+      final aRows = await a.messagesIn(aNearby.id);
+      expect(aRows.single.status, 'sent'); // no receipt loop for broadcasts
+
+      // The broadcast payload is plaintext on the wire (signed, not
+      // encrypted) — contrast with the DM round-trip test above.
+      final reassembler = Reassembler();
+      const codec = PacketCodec();
+      final sawPlaintextBroadcast = tapFrames.any((f) {
+        final full = reassembler.accept('A', f.bytes);
+        if (full == null) return false;
+        final decoded = codec.decode(full);
+        return decoded.type == PacketType.broadcast &&
+            utf8.decode(decoded.payload) == 'hello all';
+      });
+      expect(sawPlaintextBroadcast, isTrue);
+    });
+  });
+
+  group('ChatService: replay defense', () {
+    test('the same message packet delivered across two sessions (e.g. an '
+        'app restart, fresh in-memory dedup cache) is persisted only once',
+        () async {
+      final net = InMemoryNetwork();
+      final alice = await Identity.generate(displayName: 'Alice');
+      final bob = await Identity.generate(displayName: 'Bob');
+      final aliceId = await alice.deviceId;
+      final bobId = await bob.deviceId;
+      final aliceEd = await alice.ed25519PublicBytes;
+      final aliceX25519 = await alice.x25519PublicBytes;
+      final bobX25519 = await bob.x25519PublicBytes;
+
+      const ts = 1750000000;
+      final mid = randomBytes(8);
+      final aad = CryptoBox.aad(
+        messageId: mid,
+        senderId: aliceId,
+        recipientId: bobId,
+        timestamp: ts,
+      );
+      final sealed = await CryptoBox().encryptFor(
+        recipientX25519PublicKey: bobX25519,
+        plaintext: Uint8List.fromList(utf8.encode('hi bob')),
+        aad: aad,
+      );
+      final packet = await PacketBuilder(alice).build(
+        type: PacketType.message,
+        recipient: bobId,
+        payload: sealed,
+        flags: PacketFlags.encrypted | PacketFlags.storedForward,
+        messageId: mid,
+        timestamp: ts,
+      );
+      final frames = LinkFramer().frame(const PacketCodec().encode(packet), 512);
+
+      // Bob's message store is durable across sessions; a MeshRouter's
+      // in-memory DedupCache is not — that gap is exactly what
+      // MessageRepository.appendIncoming's DB-level dedup closes.
+      final bobDb = AppDatabase(NativeDatabase.memory());
+      final bobMessages = MessageRepository(bobDb);
+      net.node('RAW'); // create the raw sender node up front
+
+      Future<void> deliverToFreshBobSession(String transportName) async {
+        final contacts = InMemoryContactStore()
+          ..upsertFromAnnounce(
+            aliceId,
+            AnnouncePayload(
+              ed25519PublicKey: aliceEd,
+              x25519PublicKey: aliceX25519,
+              displayName: 'Alice',
+            ),
+          );
+        final router = MeshRouter(
+          identity: bob,
+          transport: net.node(transportName),
+          contacts: contacts,
+        );
+        await router.start();
+        final chat = ChatService(
+          identity: bob,
+          router: router,
+          contacts: contacts,
+          messages: bobMessages,
+        );
+        await chat.start();
+        net.link('RAW', transportName);
+        await settle();
+        for (final f in frames) {
+          await net.node('RAW').send(transportName, f);
+        }
+        await settle(20);
+      }
+
+      await deliverToFreshBobSession('B1'); // session 1
+      await deliverToFreshBobSession('B2'); // session 2: fresh dedup cache
+
+      final convo = await bobMessages.ensureDm(aliceId);
+      final rows = await (bobDb.select(bobDb.messages)
+            ..where((t) => t.conversationId.equals(convo.id)))
+          .get();
+      expect(rows, hasLength(1)); // durable dedup: still just one row
+      expect(rows.single.body, 'hi bob');
+    });
+  });
+
+  group('ChatService: unknown recipient key', () {
+    test('sendDm to a contact whose X25519 key is unknown is marked '
+        "'failed' and nothing is sent", () async {
+      final net = InMemoryNetwork();
+      final a = await ChatNode.create(net, 'A');
+      final stranger = await Identity.generate(displayName: 'Stranger');
+      final strangerId = await stranger.deviceId;
+
+      // A has never linked with/announced anyone, so no contact's X25519
+      // key is known.
+      final tap = net.node('TAP');
+      final tapFrames = <InboundFrame>[];
+      tap.inbound.listen(tapFrames.add);
+      net.link('A', 'TAP');
+      await settle();
+
+      await a.chat.sendDm(strangerId, 'hi');
+      await settle();
+
+      final convo = await a.messages.ensureDm(strangerId);
+      final rows = await a.messagesIn(convo.id);
+      expect(rows, hasLength(1));
+      expect(rows.single.status, 'failed');
+
+      // Nothing addressed to the stranger ever hit the wire.
+      final sawMessagePacket = tapFrames.any((f) {
+        final full = Reassembler().accept('A', f.bytes);
+        if (full == null) return false;
+        return const PacketCodec().decode(full).type == PacketType.message;
+      });
+      expect(sawMessagePacket, isFalse);
+    });
+  });
+}

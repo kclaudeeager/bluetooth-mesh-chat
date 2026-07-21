@@ -89,6 +89,12 @@ class MeshRouter {
     required DeviceId recipient,
     required Uint8List payload,
     int flags = 0,
+    // Additive: lets a caller (ChatService) pin the messageId/timestamp it
+    // already computed the CryptoBox AAD over, so the packet this method
+    // actually builds and sends matches that AAD exactly. Null (the
+    // default) preserves Phase 1 behavior — generate both here.
+    Uint8List? messageId,
+    int? timestamp,
   }) async {
     // DMs are store-and-forward-eligible: mark them so a recipient still
     // accepts them when flushed from a queue long after they were sent (the
@@ -99,7 +105,12 @@ class MeshRouter {
       flags |= PacketFlags.storedForward;
     }
     final p = await _builder.build(
-        type: type, recipient: recipient, payload: payload, flags: flags);
+        type: type,
+        recipient: recipient,
+        payload: payload,
+        flags: flags,
+        messageId: messageId,
+        timestamp: timestamp);
     _dedup.checkAndAdd(p.messageId); // never re-process own packet
     await _fanOut(_codec.encode(p));
     _maybeStore(p);
