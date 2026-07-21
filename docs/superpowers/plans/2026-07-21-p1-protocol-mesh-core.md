@@ -11,7 +11,7 @@
 ## Global Constraints
 
 - Project root: `/Users/mac/Documents/Organizations/urutare/mobile-apps/Bluetooth_chat` — run all commands from there
-- Pure Dart only in `lib/core/` — no Flutter/plugin imports (`dart:` + `package:cryptography` + `package:meta` only), so it runs in plain unit tests
+- Pure Dart only in `lib/core/` — no Flutter/plugin imports (`dart:` + `package:cryptography` only), so it runs in plain unit tests
 - Packet layout is spec §6 verbatim: header 34 bytes, Ed25519 signature 64 bytes, little-endian integers, version `0x01`, TTL zeroed during sign/verify
 - Initial TTL = 7; dedup cache capacity 10 000, 12 h expiry; forward queue 24 h expiry (spec §8)
 - DM crypto is spec §7 verbatim: ephemeral X25519 → ECDH → HKDF-SHA256 (info `btchat-dm-v1`, 32-byte key) → ChaCha20-Poly1305; payload `ephPub(32) ‖ nonce(12) ‖ ciphertext ‖ mac(16)`; AAD = `messageId(8) ‖ senderId(8) ‖ recipientId(8) ‖ timestampLE(4)`
@@ -61,7 +61,6 @@ In `pubspec.yaml`, under `dependencies:` (after `cupertino_icons`), add:
 
 ```yaml
   cryptography: ^2.7.0
-  meta: ^1.11.0
 ```
 
 Run: `flutter pub get`
