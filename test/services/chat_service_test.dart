@@ -96,6 +96,17 @@ bool _containsBytes(Uint8List haystack, List<int> needle) {
   return false;
 }
 
+/// Inverse of `ChatService._hexOf` — turns a persisted `Message.id` (or any
+/// hex string) back into the raw bytes a forged/legitimate DELIVERED
+/// receipt's payload would carry.
+Uint8List _hexToBytes(String hex) {
+  final out = Uint8List(hex.length ~/ 2);
+  for (var i = 0; i < out.length; i++) {
+    out[i] = int.parse(hex.substring(i * 2, i * 2 + 2), radix: 16);
+  }
+  return out;
+}
+
 void main() {
   setUpAll(() {
     // Every test in this file deliberately opens several independent
@@ -405,6 +416,99 @@ void main() {
         return const PacketCodec().decode(full).type == PacketType.message;
       });
       expect(sawMessagePacket, isFalse);
+    });
+  });
+
+  group('ChatService: DELIVERED receipt authentication (anti-spoof)', () {
+    test(
+        'a DELIVERED receipt from a contact who is NOT the DM recipient is '
+        'rejected, even though that contact is a genuine, signature-'
+        'verified TOFU contact of the sender', () async {
+      final net = InMemoryNetwork();
+      final a = await ChatNode.create(net, 'A');
+      final c = await ChatNode.create(net, 'C'); // real, networked contact
+      net.link('A', 'C');
+      await settle();
+
+      final aId = await a.id;
+      final cId = await c.id;
+
+      // Bob is A's actual DM recipient, but is never networked — this
+      // isolates the forged receipt from C below from any real DELIVERED
+      // ack Bob might otherwise send, so we can tell the two apart.
+      final bob = await Identity.generate(displayName: 'Bob');
+      final bobId = await bob.deviceId;
+      a.contacts.upsertFromAnnounce(
+        bobId,
+        AnnouncePayload(
+          ed25519PublicKey: await bob.ed25519PublicBytes,
+          x25519PublicKey: await bob.x25519PublicBytes,
+          displayName: 'Bob',
+        ),
+      );
+
+      await a.chat.sendDm(bobId, 'hi bob');
+      await settle(20);
+
+      final convo = await a.messages.ensureDm(bobId);
+      final sentRow = (await a.messagesIn(convo.id)).single;
+      expect(sentRow.status, 'sent'); // no real recipient to ack it
+
+      // C — a real, announce-verified contact of A, but NOT the recipient
+      // of this DM — forges a DELIVERED receipt carrying the DM's real
+      // messageId. MeshRouter accepts it (C's signature is genuinely
+      // valid), so the forgery must be caught by ChatService itself.
+      await c.router.sendPacket(
+        type: PacketType.delivered,
+        recipient: aId,
+        payload: _hexToBytes(sentRow.id),
+      );
+      await settle(20);
+
+      final afterRows = await a.messagesIn(convo.id);
+      expect(afterRows.single.status, 'sent'); // NOT flipped to delivered
+      expect(afterRows.single.id, sentRow.id);
+
+      // Sanity: C really is a TOFU-known contact of A (not e.g. silently
+      // dropped for being unknown) — proves the rejection is the new
+      // sender-authentication guard, not just "unknown sender ignored".
+      expect(a.router.contactsView.ed25519For(cId), isNotNull);
+    });
+
+    test(
+        'a forged DELIVERED receipt cannot flip an incoming (received) '
+        'message to delivered', () async {
+      final net = InMemoryNetwork();
+      final a = await ChatNode.create(net, 'A');
+      final b = await ChatNode.create(net, 'B');
+      final c = await ChatNode.create(net, 'C');
+      net.link('A', 'B');
+      net.link('A', 'C');
+      await settle();
+
+      final aId = await a.id;
+
+      // B sends A a real DM: A persists it as an INCOMING 'received' row.
+      await b.chat.sendDm(aId, 'hey A');
+      await settle(20);
+
+      final convo = await a.messages.ensureDm(await b.id);
+      final receivedRow = (await a.messagesIn(convo.id)).single;
+      expect(receivedRow.status, 'received');
+
+      // C forges a DELIVERED receipt for that same messageId. Even though
+      // the id exists and belongs to a conversation A has with a known
+      // contact, the row isn't one of A's OUTGOING messages, so it must
+      // not be touched.
+      await c.router.sendPacket(
+        type: PacketType.delivered,
+        recipient: aId,
+        payload: _hexToBytes(receivedRow.id),
+      );
+      await settle(20);
+
+      final afterRows = await a.messagesIn(convo.id);
+      expect(afterRows.single.status, 'received'); // unchanged
     });
   });
 }

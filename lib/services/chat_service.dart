@@ -45,8 +45,12 @@ import '../data/message_repository.dart';
 /// additive `id` param), and an incoming DM is persisted under
 /// `messageId.hex` too (`appendIncoming`'s `messageId` param is exactly
 /// that hex string). A DELIVERED receipt's payload is the original
-/// packet's raw `messageId` bytes, so `markStatus(hex(payload), 'delivered')`
-/// on the sender always finds the right row.
+/// packet's raw `messageId` bytes, so `hex(payload)` always names the
+/// right row *by id* — but the id alone isn't proof the receipt is
+/// genuine, since it travels in the plaintext packet header. `_onReceipt`
+/// additionally authenticates that the receipt's signed sender is the
+/// contact the matching outgoing DM was actually sent to before calling
+/// `markStatus`; see that method's doc for the full threat and guard.
 class ChatService {
   final Identity identity;
   final MeshRouter router;
@@ -231,11 +235,53 @@ class ChatService {
     );
   }
 
+  /// Handles an inbound DELIVERED receipt.
+  ///
+  /// The receipt's `messageId` payload is copied from the plaintext packet
+  /// header the recipient decrypted (see `_onMessage`) — it is NOT itself
+  /// authenticated, so a signed packet from ANY TOFU-known contact carries a
+  /// valid signature while still lying about which message it's
+  /// acknowledging. Trusting `payload` alone would let contact C forge
+  /// `{recipient: me, payload: someOtherMessageId}` and flip an arbitrary
+  /// message of mine to 'delivered', including one addressed to a different
+  /// contact, or an incoming 'received'/'failed' row (`markStatus` is
+  /// direction/status-agnostic).
+  ///
+  /// The fix binds the receipt to the conversation with its actual sender:
+  /// a legitimate DELIVERED receipt for one of my outgoing DMs can only
+  /// come from the contact that DM was sent to. So before calling
+  /// `markStatus`, we look up the target row and require ALL of:
+  /// - it exists;
+  /// - I authored it (`senderId == my hex id`) — it's one of MY outgoing
+  ///   messages, not something I received;
+  /// - it lives in the DM conversation with `p.senderId` (the id format is
+  ///   `MessageRepository.dmConversationId`, i.e. `'dm:' + contact.hex` —
+  ///   the same id `ensureDm`/`sendDm` use), i.e. `p.senderId` really is
+  ///   the contact this DM was sent to;
+  /// - its status is still `sending` or `sent` — a delivered receipt only
+  ///   ever advances a not-yet-delivered outgoing message.
+  ///
+  /// Any other receipt (spoofed sender, wrong conversation, already-final
+  /// status, or an incoming message id colliding with the receipt payload)
+  /// is silently ignored, matching the existing "drop, don't surface"
+  /// posture for untrusted wire data in this class.
   Future<void> _onReceipt(Packet p) async {
     final selfId = await _self();
     if (p.recipientId != selfId) return;
     if (p.payload.length != 8) return; // malformed receipt, ignore
-    await messages.markStatus(_hexOf(p.payload), 'delivered');
+
+    final targetId = _hexOf(p.payload);
+    final row = await messages.messageById(targetId);
+    if (row == null) return;
+    if (row.senderId != selfId.hex) return; // not my outgoing message
+    if (row.conversationId != MessageRepository.dmConversationId(p.senderId)) {
+      return; // not the DM conversation with this receipt's actual sender
+    }
+    if (row.status != 'sending' && row.status != 'sent') {
+      return; // already delivered/failed: nothing to advance
+    }
+
+    await messages.markStatus(targetId, 'delivered');
   }
 
   Future<void> _onBroadcast(Packet p) async {

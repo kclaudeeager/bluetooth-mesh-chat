@@ -156,6 +156,18 @@ class MessageRepository {
         );
   }
 
+  /// Looks up a single message row by its primary-key [id]. Returns `null`
+  /// if no such message exists.
+  ///
+  /// Used by `ChatService._onReceipt` to authenticate a DELIVERED receipt
+  /// against the actual persisted message (its conversation and sender)
+  /// before trusting it — see that method's doc for why the receipt's
+  /// plaintext-header messageId alone isn't enough.
+  Future<Message?> messageById(String id) {
+    return (_db.select(_db.messages)..where((t) => t.id.equals(id)))
+        .getSingleOrNull();
+  }
+
   /// Updates [messageId]'s status (e.g. `sending` -> `sent` -> `delivered`
   /// or `failed`). When [status] is `'delivered'`, also stamps
   /// `deliveredAt` with [_clock].
