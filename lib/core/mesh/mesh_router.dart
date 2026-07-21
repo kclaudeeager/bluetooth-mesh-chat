@@ -1,0 +1,207 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import '../identity/device_id.dart';
+import '../identity/identity.dart';
+import '../protocol/announce_payload.dart';
+import '../protocol/fragmenter.dart';
+import '../protocol/packet.dart';
+import '../protocol/packet_builder.dart';
+import '../protocol/packet_codec.dart';
+import '../transport/transport.dart';
+import 'contact_store.dart';
+import 'dedup_cache.dart';
+import 'token_bucket.dart';
+
+/// Flooding mesh router (spec §8): verify → dedup → deliver → relay.
+class MeshRouter {
+  final Identity identity;
+  final Transport transport;
+  final ContactStore _contacts;
+  final DedupCache _dedup;
+  final int maxTtl;
+  final Duration timestampWindow;
+  final DateTime Function() _clock;
+
+  late final PacketBuilder _builder;
+  static const _codec = PacketCodec();
+  final LinkFramer _framer = LinkFramer();
+  late final Reassembler _reassembler;
+
+  final Map<PeerId, DeviceId> _directPeers = {};
+  final Map<PeerId, TokenBucket> _buckets = {};
+  final _delivered = StreamController<Packet>.broadcast();
+
+  DeviceId? _selfId;
+  StreamSubscription<InboundFrame>? _inboundSub;
+  StreamSubscription<PeerEvent>? _peerSub;
+
+  MeshRouter({
+    required this.identity,
+    required this.transport,
+    required ContactStore contacts,
+    this.maxTtl = 7,
+    DedupCache? dedup,
+    DateTime Function()? clock,
+    int Function()? epochClock,
+    this.timestampWindow = const Duration(minutes: 15),
+  })  : _contacts = contacts,
+        _dedup = dedup ?? DedupCache(),
+        _clock = clock ?? DateTime.now {
+    _builder = PacketBuilder(identity, maxTtl: maxTtl, clock: epochClock);
+    _reassembler = Reassembler(clock: clock);
+  }
+
+  Stream<Packet> get delivered => _delivered.stream;
+  Map<PeerId, DeviceId> get directPeers => Map.unmodifiable(_directPeers);
+  ContactStore get contactsView => _contacts;
+
+  Future<void> start() async {
+    _selfId = await identity.deviceId;
+    await transport.start();
+    _inboundSub = transport.inbound.listen(_onFrame);
+    _peerSub = transport.peerEvents.listen((e) {
+      if (e.connected) {
+        unawaited(announce(to: e.peer));
+      } else {
+        _directPeers.remove(e.peer);
+        _buckets.remove(e.peer);
+      }
+    });
+  }
+
+  Future<void> stop() async {
+    await _inboundSub?.cancel();
+    await _peerSub?.cancel();
+    await transport.stop();
+    await _delivered.close();
+  }
+
+  Future<Packet> sendPacket({
+    required PacketType type,
+    required DeviceId recipient,
+    required Uint8List payload,
+    int flags = 0,
+  }) async {
+    final p = await _builder.build(
+        type: type, recipient: recipient, payload: payload, flags: flags);
+    _dedup.checkAndAdd(p.messageId); // never re-process own packet
+    await _fanOut(_codec.encode(p));
+    return p;
+  }
+
+  Future<void> announce({PeerId? to}) async {
+    final payload = AnnouncePayload(
+      ed25519PublicKey: await identity.ed25519PublicBytes,
+      x25519PublicKey: await identity.x25519PublicBytes,
+      displayName: identity.displayName,
+    );
+    final p = await _builder.build(
+      type: PacketType.announce,
+      recipient: DeviceId.broadcast,
+      payload: payload.encode(),
+    );
+    _dedup.checkAndAdd(p.messageId);
+    final bytes = _codec.encode(p);
+    if (to != null) {
+      await _sendTo(to, bytes);
+    } else {
+      await _fanOut(bytes);
+    }
+  }
+
+  Future<void> _onFrame(InboundFrame f) async {
+    final bucket = _buckets.putIfAbsent(
+        f.from, () => TokenBucket(clock: _clock));
+    if (!bucket.allow()) return;
+
+    Uint8List? full;
+    try {
+      full = _reassembler.accept(f.from, f.bytes);
+    } on PacketFormatException {
+      return;
+    }
+    if (full == null) return;
+
+    Packet p;
+    try {
+      p = _codec.decode(full);
+    } on PacketFormatException {
+      return;
+    }
+    if (p.senderId == _selfId) return; // own echo
+    if (_dedup.checkAndAdd(p.messageId)) return; // duplicate
+    if (!_timestampSane(p)) return;
+
+    if (p.type == PacketType.announce) {
+      final ok = await _handleAnnounce(p, f.from);
+      if (ok) await _maybeRelay(p, f.from);
+      return;
+    }
+
+    final senderKey = _contacts.ed25519For(p.senderId);
+    final verified =
+        senderKey != null && await _builder.verifyPacket(p, senderKey);
+    if (senderKey != null && !verified) return; // known sender, bad sig
+
+    final forMe = p.recipientId == _selfId;
+    if (verified && (forMe || p.isBroadcast)) {
+      _delivered.add(p);
+    }
+    if (!forMe) {
+      await _maybeRelay(p, f.from); // unknown-sender packets relay too (§8)
+    }
+  }
+
+  Future<bool> _handleAnnounce(Packet p, PeerId from) async {
+    final AnnouncePayload payload;
+    try {
+      payload = AnnouncePayload.decode(p.payload);
+    } on PacketFormatException {
+      return false;
+    }
+    if (!await payload.matchesSender(p.senderId)) return false;
+    if (!await _builder.verifyPacket(p, payload.ed25519PublicKey)) {
+      return false;
+    }
+    final isFirstContact = _contacts.byId(p.senderId) == null;
+    _contacts.upsertFromAnnounce(p.senderId, payload);
+    if (p.ttl == maxTtl) {
+      // Unrelayed → the announcing device is on the other end of this link.
+      _directPeers[from] = p.senderId;
+      if (isFirstContact) {
+        unawaited(announce(to: from)); // let them learn us too
+      }
+    }
+    return true;
+  }
+
+  bool _timestampSane(Packet p) {
+    if (p.flags & PacketFlags.storedForward != 0) return true;
+    final now = _clock().millisecondsSinceEpoch ~/ 1000;
+    return (now - p.timestamp).abs() <= timestampWindow.inSeconds;
+  }
+
+  Future<void> _maybeRelay(Packet p, PeerId arrivedFrom) async {
+    if (p.ttl <= 1) return;
+    final bytes = _codec.encode(p.copyWith(ttl: p.ttl - 1));
+    await _fanOut(bytes, except: arrivedFrom);
+  }
+
+  Future<void> _fanOut(Uint8List packetBytes, {PeerId? except}) async {
+    for (final peer in transport.connectedPeers) {
+      if (peer == except) continue;
+      await _sendTo(peer, packetBytes);
+    }
+  }
+
+  Future<void> _sendTo(PeerId peer, Uint8List packetBytes) async {
+    try {
+      for (final frame in _framer.frame(packetBytes, transport.mtuFor(peer))) {
+        await transport.send(peer, frame);
+      }
+    } on StateError {
+      // peer vanished mid-send; flooding tolerates the loss
+    }
+  }
+}
