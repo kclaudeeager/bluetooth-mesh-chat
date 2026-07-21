@@ -13,7 +13,7 @@ void main() {
   test('upsert stores keys, name and lastSeen; byId/ed25519For/x25519For',
       () async {
     var now = DateTime.utc(2026, 1, 1);
-    final store = ContactStore(clock: () => now);
+    final store = InMemoryContactStore(clock: () => now);
     final alice = await Identity.generate(displayName: 'Alice');
     final aliceId = await alice.deviceId;
 
@@ -31,7 +31,7 @@ void main() {
   });
 
   test('unknown id returns nulls', () async {
-    final store = ContactStore();
+    final store = InMemoryContactStore();
     final ghost = await (await Identity.generate(displayName: 'G')).deviceId;
     expect(store.byId(ghost), isNull);
     expect(store.ed25519For(ghost), isNull);

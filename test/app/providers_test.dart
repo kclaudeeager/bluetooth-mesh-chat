@@ -1,0 +1,201 @@
+import 'package:bluetooth_chat/app/null_transport.dart';
+import 'package:bluetooth_chat/app/providers.dart';
+import 'package:bluetooth_chat/data/app_database.dart';
+import 'package:bluetooth_chat/data/message_repository.dart';
+import 'package:bluetooth_chat/services/identity_store.dart';
+import 'package:drift/drift.dart' show driftRuntimeOptions;
+import 'package:drift/native.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../support/fake_secure_storage.dart';
+import '../support/in_memory_network.dart';
+import '../support/test_nodes.dart' show settle;
+
+/// `IdentityStore`'s private secure-storage key, duplicated here the same
+/// way `test/services/identity_store_test.dart` does, to plant a corrupted
+/// blob directly (there is no public API to do so).
+const _identityKey = 'identity.v1';
+
+/// Builds a [ProviderContainer] wired for tests: an isolated in-memory
+/// drift database, a fresh [FakeSecureStorage] (so each container gets its
+/// own generated identity), and [transport] as the mesh transport. Registers
+/// the container's disposal with `addTearDown` (this also exercises
+/// [chatSystemProvider]'s dispose hook, which stops the chat service and
+/// router, and [appDatabaseProvider]'s, which closes the database).
+ProviderContainer _buildContainer(Transport transport) {
+  final container = ProviderContainer(
+    overrides: [
+      appDatabaseProvider.overrideWith((ref) {
+        final db = AppDatabase(NativeDatabase.memory());
+        ref.onDispose(db.close);
+        return db;
+      }),
+      secureStorageProvider.overrideWithValue(FakeSecureStorage()),
+      transportProvider.overrideWithValue(transport),
+    ],
+  );
+  addTearDown(container.dispose);
+  return container;
+}
+
+/// Reads a [StreamProvider]'s first emitted value.
+///
+/// Riverpod only keeps a (non-autoDispose) `StreamProvider`'s underlying
+/// `Stream` subscription alive for as long as something is actively
+/// listening. In the real app that's always true (some widget's
+/// `ref.watch` is listening), but a bare, one-shot `container.read(x.future)`
+/// with *no* listener at all races the container's own
+/// no-active-listener teardown against the stream's first
+/// (microtask-scheduled) event — and loses: the subscription is torn down
+/// before that first event is ever delivered, so `.future` never
+/// completes. This helper keeps a throwaway listener alive for the
+/// container's lifetime before awaiting `.future`, matching how the real
+/// app is always watched by some widget.
+Future<T> _readStream<T>(
+  ProviderContainer container,
+  StreamProvider<T> provider,
+) {
+  container.listen(provider, (_, _) {});
+  return container.read(provider.future);
+}
+
+void main() {
+  setUpAll(() {
+    // Every test in this file opens several independent in-memory
+    // AppDatabases (one per simulated node/container) — expected and safe
+    // here, so silence drift's "opened twice" heuristic warning (same
+    // rationale as test/services/chat_service_test.dart).
+    driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
+  });
+
+  group('two-container integration: the provider graph yields a working '
+      'two-node system', () {
+    test(
+        'A and B, each composed from its own ProviderContainer sharing an '
+        'InMemoryNetwork, exchange ANNOUNCE then an encrypted DM end-to-end '
+        'through the graph — B receives+persists it via its '
+        'messageRepository, and A sees delivered', () async {
+      final net = InMemoryNetwork();
+      final containerA = _buildContainer(net.node('A'));
+      final containerB = _buildContainer(net.node('B'));
+
+      // Resolving chatSystemProvider drives the whole composition root:
+      // identity load-or-create, drift-store hydration, MeshRouter.start,
+      // ChatService.start — all in the required order, for both nodes.
+      final systemA = await containerA.read(chatSystemProvider.future);
+      final systemB = await containerB.read(chatSystemProvider.future);
+
+      // Sanity: distinct, real identities came out of the graph.
+      final aId = await systemA.identity.deviceId;
+      final bId = await systemB.identity.deviceId;
+      expect(aId, isNot(bId));
+      expect(aId.hex, hasLength(16));
+
+      // Link the two simulated transports *after* both routers have
+      // started: MeshRouter reacts to the resulting PeerEvent by announcing
+      // to the new peer, exactly like test/support/test_nodes.dart's `Node`.
+      net.link('A', 'B');
+      await settle();
+
+      await systemA.chatService.sendDm(bId, 'hi from A');
+      await settle(30);
+
+      // B decrypted and durably persisted the DM, reachable through the
+      // exact MessageRepository the provider graph constructed for B.
+      final bConvo = await systemB.messageRepository.ensureDm(aId);
+      final bRows = await systemB.messageRepository.watchConversation(bConvo.id).first;
+      expect(bRows, hasLength(1));
+      expect(bRows.single.body, 'hi from A');
+      expect(bRows.single.status, 'received');
+
+      // A's outgoing copy reached 'delivered': the DELIVERED receipt
+      // round-tripped back through both containers' MeshRouters/ChatServices.
+      final aConvo = await systemA.messageRepository.ensureDm(bId);
+      final aRows = await systemA.messageRepository.watchConversation(aConvo.id).first;
+      expect(aRows.single.status, 'delivered');
+      expect(aRows.single.id, bRows.single.id);
+
+      // The reactive UI providers reflect the same state, resolved through
+      // each container independently.
+      final bConversations = await _readStream(containerB, conversationsProvider);
+      expect(bConversations.map((c) => c.id), contains(bConvo.id));
+
+      final bConvoMessages = await _readStream(
+        containerB,
+        conversationMessagesProvider(bConvo.id),
+      );
+      expect(bConvoMessages.single.body, 'hi from A');
+    });
+  });
+
+  group('single-container: the bootstrap holder + reactive providers', () {
+    test(
+        'identity loads, chatService/messageRepository are wired end-to-end, '
+        'sendNearby persists locally, and conversationsProvider/'
+        'conversationMessagesProvider reflect it', () async {
+      final container = _buildContainer(NullTransport());
+
+      final system = await container.read(chatSystemProvider.future);
+
+      // Identity really loaded (a non-null, well-formed deviceId).
+      final deviceId = await system.identity.deviceId;
+      expect(deviceId.hex, hasLength(16));
+
+      // The convenience per-field providers resolve to the SAME instances
+      // chatSystemProvider constructed — proving they're projections, not
+      // separate constructions.
+      final chatService = await container.read(chatServiceProvider.future);
+      final messageRepository =
+          await container.read(messageRepositoryProvider.future);
+      expect(identical(chatService, system.chatService), isTrue);
+      expect(identical(messageRepository, system.messageRepository), isTrue);
+
+      await system.chatService.sendNearby('hello nearby');
+
+      // Persisted locally into the Nearby conversation.
+      final nearbyRows = await system.messageRepository
+          .watchConversation(MessageRepository.nearbyConversationId)
+          .first;
+      expect(nearbyRows, hasLength(1));
+      expect(nearbyRows.single.body, 'hello nearby');
+      expect(nearbyRows.single.status, 'sent');
+
+      // The reactive UI providers pick it up too.
+      final conversations = await _readStream(container, conversationsProvider);
+      expect(
+        conversations.map((c) => c.id),
+        contains(MessageRepository.nearbyConversationId),
+      );
+
+      final nearbyMessages = await _readStream(
+        container,
+        conversationMessagesProvider(MessageRepository.nearbyConversationId),
+      );
+      expect(nearbyMessages.single.body, 'hello nearby');
+    });
+  });
+
+  group('identityProvider error surface', () {
+    test(
+        'a corrupted persisted identity blob surfaces as an AsyncError on '
+        'identityProvider, not a silently-regenerated identity', () async {
+      final storage = FakeSecureStorage();
+      await storage.write(key: _identityKey, value: 'not valid json at all');
+
+      final container = ProviderContainer(
+        overrides: [secureStorageProvider.overrideWithValue(storage)],
+      );
+      addTearDown(container.dispose);
+
+      await expectLater(
+        container.read(identityProvider.future),
+        throwsA(isA<IdentityCorruptedException>()),
+      );
+
+      final asyncValue = container.read(identityProvider);
+      expect(asyncValue.hasError, isTrue);
+      expect(asyncValue.error, isA<IdentityCorruptedException>());
+    });
+  });
+}

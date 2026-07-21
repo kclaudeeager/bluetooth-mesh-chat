@@ -25,16 +25,22 @@ class PacketBuilder {
     required DeviceId recipient,
     required Uint8List payload,
     int flags = 0,
+    Uint8List? messageId,
+    int? timestamp,
   }) async {
     final unsigned = Packet(
       version: PacketCodec.version,
       type: type,
       ttl: maxTtl,
       flags: flags,
-      messageId: randomBytes(8),
+      // Both optional: a caller (e.g. ChatService, encrypting a DM before a
+      // Packet exists) may pin these to values it already computed an AAD
+      // over; default behavior (null → generate here) is unchanged for
+      // every existing caller.
+      messageId: messageId ?? randomBytes(8),
       senderId: await identity.deviceId,
       recipientId: recipient,
-      timestamp: _clock(),
+      timestamp: timestamp ?? _clock(),
       payload: payload,
       signature: Uint8List(PacketCodec.signatureLength),
     );

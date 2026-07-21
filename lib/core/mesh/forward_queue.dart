@@ -11,14 +11,26 @@ class _Entry {
 
 /// Store-and-forward queue (spec §8): hold DMs for known-but-unreachable
 /// contacts; 24 h expiry, 50 MB cap, oldest evicted first.
-/// In-memory for Phase 1; Phase 2 adds a drift-backed implementation.
-class ForwardQueue {
+///
+/// This is the seam `MeshRouter` is typed against, so either the in-memory
+/// [InMemoryForwardQueue] (Phase 1) or a durable, drift-backed
+/// implementation (Phase 2, see `lib/data/drift_forward_queue.dart`) can be
+/// wired in without changing `MeshRouter`.
+abstract class ForwardQueue {
+  void enqueue(DeviceId recipient, Uint8List packetBytes);
+  List<Uint8List> takeFor(DeviceId recipient);
+  int get totalBytes;
+}
+
+/// In-memory [ForwardQueue]. Used by Phase 1 and by tests; not durable
+/// across process restarts.
+class InMemoryForwardQueue implements ForwardQueue {
   final Duration expiry;
   final int maxBytes;
   final DateTime Function() _clock;
   final List<_Entry> _entries = [];
 
-  ForwardQueue({
+  InMemoryForwardQueue({
     this.expiry = const Duration(hours: 24),
     this.maxBytes = 50 * 1024 * 1024,
     DateTime Function()? clock,
@@ -32,11 +44,13 @@ class ForwardQueue {
     }
   }
 
+  @override
   void enqueue(DeviceId recipient, Uint8List packetBytes) {
     _entries.add(_Entry(recipient, packetBytes, _clock()));
     _prune();
   }
 
+  @override
   List<Uint8List> takeFor(DeviceId recipient) {
     _prune();
     final taken = _entries
@@ -47,6 +61,7 @@ class ForwardQueue {
     return taken;
   }
 
+  @override
   int get totalBytes =>
       _entries.fold(0, (sum, e) => sum + e.packetBytes.length);
 }

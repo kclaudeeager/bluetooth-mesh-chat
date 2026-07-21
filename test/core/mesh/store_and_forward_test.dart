@@ -9,10 +9,10 @@ void main() {
   test('relay stores DM for offline contact and delivers on reconnect',
       () async {
     final net = InMemoryNetwork();
-    final a = await Node.create(net, 'A', forwardQueue: ForwardQueue());
-    final bQueue = ForwardQueue();
+    final a = await Node.create(net, 'A', forwardQueue: InMemoryForwardQueue());
+    final bQueue = InMemoryForwardQueue();
     await Node.create(net, 'B', forwardQueue: bQueue);
-    final c = await Node.create(net, 'C', forwardQueue: ForwardQueue());
+    final c = await Node.create(net, 'C', forwardQueue: InMemoryForwardQueue());
 
     // Everyone meets everyone (announces flood the line A-B-C).
     net.link('A', 'B');
@@ -42,9 +42,9 @@ void main() {
 
   test('sender itself queues when it has no path at send time', () async {
     final net = InMemoryNetwork();
-    final aQueue = ForwardQueue();
+    final aQueue = InMemoryForwardQueue();
     final a = await Node.create(net, 'A', forwardQueue: aQueue);
-    final b = await Node.create(net, 'B', forwardQueue: ForwardQueue());
+    final b = await Node.create(net, 'B', forwardQueue: InMemoryForwardQueue());
 
     net.link('A', 'B');
     await settle(24); // A and B know each other
@@ -70,10 +70,10 @@ void main() {
     final base = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     var aTime = base; // sender's clock; fresh during announce, back-dated for the DM
     final a = await Node.create(net, 'A',
-        epochClock: () => aTime, forwardQueue: ForwardQueue());
-    final bQueue = ForwardQueue();
+        epochClock: () => aTime, forwardQueue: InMemoryForwardQueue());
+    final bQueue = InMemoryForwardQueue();
     await Node.create(net, 'B', forwardQueue: bQueue);
-    final c = await Node.create(net, 'C', forwardQueue: ForwardQueue());
+    final c = await Node.create(net, 'C', forwardQueue: InMemoryForwardQueue());
 
     net.link('A', 'B');
     net.link('B', 'C');

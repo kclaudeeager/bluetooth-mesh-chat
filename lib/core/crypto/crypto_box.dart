@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 
+import '../identity/device_id.dart';
 import '../protocol/packet.dart';
 import 'random_bytes.dart';
 
@@ -21,16 +22,42 @@ class CryptoBox {
   static final Uint8List _hkdfInfo =
       Uint8List.fromList('btchat-dm-v1'.codeUnits);
 
-  /// AAD binding a DM box to its packet envelope (spec §7).
-  static Uint8List aadFor(Packet p) {
+  /// AAD binding a DM box to its packet envelope (spec §7):
+  /// `messageId(8) ‖ senderId(8) ‖ recipientId(8) ‖ timestampLE(4)`.
+  ///
+  /// Built from raw fields (not a [Packet]) so a caller can compute the AAD
+  /// *before* a wire [Packet] exists — e.g. `ChatService.sendDm` must encrypt
+  /// the DM body first, then hand the resulting sealed box to
+  /// `MeshRouter.sendPacket`, which builds the actual packet. To make the
+  /// two sides agree, the caller generates the `messageId`/`timestamp`
+  /// itself and passes the SAME values through to `sendPacket` (which
+  /// threads them into `PacketBuilder.build` instead of generating new
+  /// ones), so the packet that is ultimately sent has exactly the header
+  /// fields this AAD was computed from. [aadFor] remains the convenience
+  /// form for a caller that already holds a built [Packet] (e.g. the
+  /// receive path, where the packet is already final).
+  static Uint8List aad({
+    required Uint8List messageId,
+    required DeviceId senderId,
+    required DeviceId recipientId,
+    required int timestamp,
+  }) {
     final out = BytesBuilder()
-      ..add(p.messageId)
-      ..add(p.senderId.bytes)
-      ..add(p.recipientId.bytes)
+      ..add(messageId)
+      ..add(senderId.bytes)
+      ..add(recipientId.bytes)
       ..add(Uint8List(4)
-        ..buffer.asByteData().setUint32(0, p.timestamp, Endian.little));
+        ..buffer.asByteData().setUint32(0, timestamp, Endian.little));
     return out.toBytes();
   }
+
+  /// AAD binding a DM box to its packet envelope (spec §7).
+  static Uint8List aadFor(Packet p) => aad(
+        messageId: p.messageId,
+        senderId: p.senderId,
+        recipientId: p.recipientId,
+        timestamp: p.timestamp,
+      );
 
   Future<SecretKey> _deriveKey(
       SimpleKeyPair local, SimplePublicKey remote) async {
