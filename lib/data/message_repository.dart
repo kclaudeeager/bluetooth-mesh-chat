@@ -140,6 +140,7 @@ class MessageRepository {
     required String senderId,
     required String kind,
     String? body,
+    String? fileId,
     required int createdAt,
   }) {
     return _db.into(_db.messages).insertReturningOrNull(
@@ -149,6 +150,7 @@ class MessageRepository {
             senderId: senderId,
             kind: kind,
             body: Value(body),
+            fileId: Value(fileId),
             status: 'received',
             createdAt: createdAt,
           ),

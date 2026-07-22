@@ -158,6 +158,27 @@ void main() {
       expect(rows.length, 1); // durable dedup: row count stays 1
       expect(rows.single.body, 'hello once'); // original content untouched
     });
+
+    test('appendIncoming with fileId persists a file-kind message carrying '
+        'it', () async {
+      final repo = MessageRepository(db);
+      final convo = await repo.ensureDm(bob);
+
+      final msg = await repo.appendIncoming(
+        messageId: 'wire-id-3',
+        conversationId: convo.id,
+        senderId: bob.hex,
+        kind: 'file',
+        body: 'photo.jpg',
+        fileId: 'abcd1234',
+        createdAt: 1500,
+      );
+
+      expect(msg, isNotNull);
+      expect(msg!.kind, 'file');
+      expect(msg.fileId, 'abcd1234');
+      expect(msg.body, 'photo.jpg');
+    });
   });
 
   group('watchConversation', () {
