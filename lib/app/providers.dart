@@ -29,14 +29,16 @@ library;
 
 import 'dart:async';
 import 'dart:developer' as developer;
-import 'dart:io' show Platform;
+import 'dart:io' show Directory, Platform;
 import 'dart:typed_data';
 
 import 'package:bluetooth_low_energy/bluetooth_low_energy.dart'
     show BluetoothLowEnergyState;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:path_provider/path_provider.dart';
 
+import '../core/file/file_transfer_service.dart';
 import '../core/identity/device_id.dart';
 import '../core/identity/identity.dart';
 import '../core/mesh/contact_store.dart';
@@ -46,6 +48,8 @@ import '../core/transport/transport.dart';
 import '../data/app_database.dart' hide Contact;
 import '../data/drift_contact_store.dart';
 import '../data/drift_forward_queue.dart';
+import '../data/file_repository.dart';
+import '../data/file_storage.dart';
 import '../data/message_repository.dart';
 import '../services/chat_service.dart';
 import '../services/identity_store.dart';
@@ -84,6 +88,23 @@ final appDatabaseProvider = Provider<AppDatabase>((ref) {
   ref.onDispose(db.close);
   return db;
 });
+
+/// The base directory received files are saved under (via [FileStorage]),
+/// resolved through `path_provider`'s app-documents directory.
+///
+/// This is the ONLY place `path_provider` is called anywhere in the
+/// composition root -- deliberately factored into its own overridable
+/// provider (rather than calling `getApplicationDocumentsDirectory()`
+/// inline inside [chatSystemProvider]) so tests can swap in a temp
+/// directory (`Directory.systemTemp.createTempSync(...)`) instead, the same
+/// way [appDatabaseProvider] is overridden with an in-memory database. See
+/// `test/ui/test_harness.dart`'s `testOverrides()` -- every widget test
+/// overrides this, or it would hit the real plugin, which isn't available
+/// under `flutter test`'s host platform.
+final fileStorageDirectoryProvider = FutureProvider<Directory>(
+  (ref) async => getApplicationDocumentsDirectory(),
+  retry: _noRetry,
+);
 
 /// Platform secure storage (Keystore on Android, Keychain on iOS) backing
 /// [identityStoreProvider]. Tests override this with `FakeSecureStorage`.
@@ -229,6 +250,8 @@ class ChatSystem {
   final ForwardQueue forwardQueue;
   final MessageRepository messageRepository;
   final ChatService chatService;
+  final FileRepository fileRepository;
+  final FileTransferService fileTransfer;
 
   /// Whether the underlying transport's `start()` actually came up (Phase
   /// 2b Task 6). `true` for [NullTransport] (a no-op `start()` that never
@@ -250,6 +273,8 @@ class ChatSystem {
     required this.forwardQueue,
     required this.messageRepository,
     required this.chatService,
+    required this.fileRepository,
+    required this.fileTransfer,
     required this.transportAvailable,
   });
 }
@@ -381,12 +406,23 @@ class _ResilientTransport implements Transport {
 /// 4. construct [MessageRepository] over the same database.
 /// 5. construct [ChatService] and `await chatService.start()` (subscribes
 ///    to `router.delivered`).
+/// 6. construct [FileRepository] over the same database, resolve
+///    [fileStorageDirectoryProvider] and build a [FileStorage] over it, then
+///    construct [FileTransferService] and `await fileTransfer.start()`
+///    (also subscribes to `router.delivered`/`router.peerConnected` — both
+///    broadcast streams, so this coexists with [ChatService]'s own
+///    subscription without stepping on it). Every [FileTransferService]
+///    progress/state update is persisted via [FileRepository.upsert];
+///    `onFileReceived` additionally writes the file's bytes to disk via
+///    [FileStorage.save] and records the resulting path with
+///    [FileRepository.setLocalPath].
 ///
-/// On dispose, best-effort stops the chat service and router (fire-and-
-/// forget: `Ref.onDispose` callbacks are synchronous, so the `Future`s
-/// returned by `stop()` are not awaited here — this matches the
-/// composition root's job of teardown-on-best-effort, e.g. on hot restart
-/// or a test's `container.dispose()`, not a durability guarantee).
+/// On dispose, best-effort stops the chat service, file-transfer service,
+/// and router (fire-and-forget: `Ref.onDispose` callbacks are synchronous,
+/// so the `Future`s returned by `stop()` are not awaited here — this
+/// matches the composition root's job of teardown-on-best-effort, e.g. on
+/// hot restart or a test's `container.dispose()`, not a durability
+/// guarantee).
 final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
   final identity = await ref.watch(identityProvider.future);
   final db = ref.watch(appDatabaseProvider);
@@ -420,8 +456,30 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
   );
   await chatService.start();
 
+  final fileRepository = FileRepository(db);
+  final fileStorageDir = await ref.watch(fileStorageDirectoryProvider.future);
+  final fileStorage = FileStorage(fileStorageDir);
+  final fileTransfer = FileTransferService(
+    identity: identity,
+    router: router,
+    contacts: contactStore,
+    onFileReceived: (rf) {
+      // Sync callback (see FileTransferService.onFileReceived) — kick off
+      // the async disk write + localPath persistence without blocking it.
+      // The `events` stream (subscribed just below) has already persisted
+      // this transfer's row as `complete`; this only adds the path.
+      unawaited(() async {
+        final path = await fileStorage.save(rf);
+        await fileRepository.setLocalPath(FileRepository.hexOf(rf.fileId), path);
+      }());
+    },
+  );
+  fileTransfer.events.listen((p) => unawaited(fileRepository.upsert(p)));
+  await fileTransfer.start();
+
   ref.onDispose(() {
     unawaited(chatService.stop());
+    unawaited(fileTransfer.stop());
     unawaited(router.stop());
   });
 
@@ -432,6 +490,8 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
     forwardQueue: forwardQueue,
     messageRepository: messageRepository,
     chatService: chatService,
+    fileRepository: fileRepository,
+    fileTransfer: fileTransfer,
     transportAvailable: transport.isAvailable,
   );
 }, retry: _noRetry);
@@ -493,6 +553,35 @@ final chatServiceProvider = FutureProvider<ChatService>(
   (ref) async => (await ref.watch(chatSystemProvider.future)).chatService,
   retry: _noRetry,
 );
+
+/// Convenience projection of [chatSystemProvider] for UI code that only
+/// needs the file-transfer service (e.g. to call `sendFile`/`cancelTransfer`
+/// or watch its `events`).
+final fileTransferServiceProvider = FutureProvider<FileTransferService>(
+  (ref) async => (await ref.watch(chatSystemProvider.future)).fileTransfer,
+  retry: _noRetry,
+);
+
+/// Convenience projection of [chatSystemProvider] for UI code that only
+/// needs the file repository.
+final fileRepositoryProvider = FutureProvider<FileRepository>(
+  (ref) async => (await ref.watch(chatSystemProvider.future)).fileRepository,
+  retry: _noRetry,
+);
+
+/// Reactive per-file progress/state view (for a file card in a chat
+/// bubble), keyed by the same hex file id [FileRepository.hexOf] produces
+/// (and [FileRepository.upsert]/`setLocalPath` key rows by). Waits for
+/// [chatSystemProvider] to finish composing before subscribing, then mirrors
+/// [FileRepository.watchById] -- `null` until a row for [id] exists (no
+/// transfer started/received yet), then the latest persisted [FileRow] on
+/// every change (including once `localPath` is set after a receive
+/// completes).
+final fileTransferProgressProvider =
+    StreamProvider.family<FileRow?, String>((ref, id) async* {
+  final repo = await ref.watch(fileRepositoryProvider.future);
+  yield* repo.watchById(id);
+}, retry: _noRetry);
 
 /// Convenience projection of [chatSystemProvider] for UI code that wants to
 /// show a non-fatal "Bluetooth unavailable — turn it on to connect"

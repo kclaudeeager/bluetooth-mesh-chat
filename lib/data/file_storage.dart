@@ -16,8 +16,8 @@ class FileStorage {
 
   FileStorage(this.baseDir);
 
-  /// Writes [file]'s bytes to `<baseDir>/received/<hex(fileId)>_<sanitized
-  /// name>` (creating the `received/` directory if needed) and returns the
+  /// Writes [file]'s bytes to `baseDir/received/hex(fileId)_sanitized-name`
+  /// (creating the `received/` directory if needed) and returns the
   /// absolute path.
   ///
   /// The hex-encoded `fileId` prefix guarantees two transfers never collide

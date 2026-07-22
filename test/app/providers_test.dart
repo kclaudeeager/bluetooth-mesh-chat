@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:bluetooth_chat/app/null_transport.dart';
@@ -118,6 +119,13 @@ ProviderContainer _buildContainer(Transport transport, {Duration? startTimeout})
       }),
       secureStorageProvider.overrideWithValue(FakeSecureStorage()),
       transportProvider.overrideWithValue(transport),
+      fileStorageDirectoryProvider.overrideWith((ref) async {
+        final dir = Directory.systemTemp.createTempSync('providers_test_files');
+        ref.onDispose(() {
+          if (dir.existsSync()) dir.deleteSync(recursive: true);
+        });
+        return dir;
+      }),
       if (startTimeout != null)
         startTimeoutProvider.overrideWithValue(startTimeout),
     ],
