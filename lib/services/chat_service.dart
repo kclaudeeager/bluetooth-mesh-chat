@@ -242,18 +242,32 @@ class ChatService {
       id: fileId,
     );
 
-    final localPath = await fileStorage.saveBytes(
-      id: fileId,
-      name: name,
-      bytes: bytes,
-    );
-    await fileRepository.saveOutgoingCopy(
-      id: fileId,
-      name: name,
-      mime: mime,
-      size: bytes.length,
-      localPath: localPath,
-    );
+    // Best-effort: this local replay copy is a nice-to-have (see the class
+    // doc above), NOT part of the actual encrypted transfer -- a failure
+    // here (e.g. disk full/IO error writing the sender's own copy) must
+    // never strand the message row at 'sending' by propagating past the
+    // markStatus call below.
+    try {
+      final localPath = await fileStorage.saveBytes(
+        id: fileId,
+        name: name,
+        bytes: bytes,
+      );
+      await fileRepository.saveOutgoingCopy(
+        id: fileId,
+        name: name,
+        mime: mime,
+        size: bytes.length,
+        localPath: localPath,
+      );
+    } catch (e, st) {
+      developer.log(
+        'ChatService: failed to persist outgoing copy for $fileId: $e',
+        name: 'ChatService',
+        error: e,
+        stackTrace: st,
+      );
+    }
 
     // Move the row off appendOutgoing's default 'sending' status, mirroring
     // sendDm — otherwise the Chats-tab row's DeliveryTick shows a perpetual

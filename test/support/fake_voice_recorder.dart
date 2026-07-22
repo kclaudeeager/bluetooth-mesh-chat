@@ -26,6 +26,12 @@ class FakeVoiceRecorder implements VoiceRecorder {
   int cancelCallCount = 0;
   bool _isRecording = false;
 
+  /// If set, [start] awaits this before completing -- lets a test hold
+  /// `start()` "in flight" to simulate a widget being disposed while it's
+  /// still pending (the async-start race a `_ChatInputRow` dispose fix must
+  /// guard against).
+  Future<void>? startDelay;
+
   @override
   Future<bool> hasPermission() async {
     hasPermissionCallCount++;
@@ -35,6 +41,7 @@ class FakeVoiceRecorder implements VoiceRecorder {
   @override
   Future<void> start() async {
     startCallCount++;
+    if (startDelay != null) await startDelay;
     _isRecording = true;
   }
 

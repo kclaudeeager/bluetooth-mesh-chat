@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -617,6 +618,96 @@ void main() {
       expect(find.byKey(const Key('chat-recording-timer')), findsNothing);
 
       await settleDriftWatchTeardown(tester);
+    });
+
+    testWidgets(
+        'disposing the screen while actively recording (no explicit stop/'
+        'cancel) still cancels the recorder -- Finding 1: the mic must not '
+        'keep recording after the user navigates away', (tester) async {
+      final fakeRecorder = FakeVoiceRecorder();
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationMessagesProvider(
+              conversationId,
+            ).overrideWith((ref) => Stream.value(const <Message>[])),
+            myDeviceIdProvider.overrideWith((ref) async => myId),
+            voiceRecorderProvider.overrideWithValue(fakeRecorder),
+          ],
+          child: MaterialApp(
+            home: ChatScreen(
+              conversationId: conversationId,
+              title: 'Bob',
+              peerId: peerId,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('chat-mic-button')));
+      await tester.pump();
+      await tester.pump();
+      expect(fakeRecorder.startCallCount, 1);
+
+      // Navigate away without tapping stop/cancel: replace the whole tree,
+      // which disposes _ChatInputRowState while `_recording` is still true.
+      await tester.pumpWidget(const SizedBox());
+
+      expect(fakeRecorder.cancelCallCount, 1);
+      expect(fakeRecorder.stopCallCount, 0);
+    });
+
+    testWidgets(
+        'disposing the screen while VoiceRecorder.start() is still in '
+        'flight cancels the recorder once start() resolves -- Finding 2: '
+        'the async-start race must not leave a started recorder running',
+        (tester) async {
+      final startGate = Completer<void>();
+      final fakeRecorder = FakeVoiceRecorder()..startDelay = startGate.future;
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationMessagesProvider(
+              conversationId,
+            ).overrideWith((ref) => Stream.value(const <Message>[])),
+            myDeviceIdProvider.overrideWith((ref) async => myId),
+            voiceRecorderProvider.overrideWithValue(fakeRecorder),
+          ],
+          child: MaterialApp(
+            home: ChatScreen(
+              conversationId: conversationId,
+              title: 'Bob',
+              peerId: peerId,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('chat-mic-button')));
+      // One pump flushes hasPermission()'s microtask and reaches start(),
+      // which then suspends on startGate -- start() has been called, but
+      // `_recording` is never set true (dispose's own `if (_recording)`
+      // catch-all can't help here; the fix inside _startRecording must).
+      await tester.pump();
+      expect(fakeRecorder.startCallCount, 1);
+      expect(fakeRecorder.cancelCallCount, 0);
+
+      // Dispose the screen while start() is still pending.
+      await tester.pumpWidget(const SizedBox());
+
+      // Now let start() resolve -- the widget is already disposed at this
+      // point, so the resumed _startRecording must tear the recorder down.
+      startGate.complete();
+      await tester.pump();
+      await tester.pump();
+
+      expect(fakeRecorder.cancelCallCount, 1);
     });
   });
 }

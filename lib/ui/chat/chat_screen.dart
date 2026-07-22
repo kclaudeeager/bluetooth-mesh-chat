@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../app/providers.dart';
 import '../../core/identity/device_id.dart';
 import '../../data/app_database.dart' hide Contact;
+import '../../services/voice_recorder.dart';
 import 'file_card.dart';
 import 'message_bubble.dart';
 import 'voice_message_bubble.dart';
@@ -248,9 +249,28 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
   Duration _elapsed = Duration.zero;
   Timer? _timer;
 
+  /// `true` once [dispose] has run. Checked (instead of relying solely on
+  /// `mounted`) across the awaits in [_startRecording] so a widget disposed
+  /// while `hasPermission()`/`start()` are in flight reliably tears down
+  /// whatever the recorder ends up doing -- see [dispose]'s doc.
+  bool _disposed = false;
+
+  /// The [VoiceRecorder] a recording in progress was started on, captured
+  /// here (rather than re-read from `ref` in [dispose], which may not be
+  /// safe once this state is disposed) so [dispose] can cancel it if the
+  /// user navigates away mid-recording instead of stopping/canceling first
+  /// -- otherwise the underlying `record` plugin session stays live and the
+  /// mic keeps recording indefinitely with nothing left able to stop it.
+  VoiceRecorder? _activeRecorder;
+
   @override
   void dispose() {
     _timer?.cancel();
+    _disposed = true;
+    final recorder = _activeRecorder;
+    if (_recording && recorder != null) {
+      unawaited(recorder.cancel());
+    }
     super.dispose();
   }
 
@@ -260,6 +280,7 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
 
     final recorder = ref.read(voiceRecorderProvider);
     final hasPermission = await recorder.hasPermission();
+    if (_disposed) return;
     if (!hasPermission) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -274,7 +295,14 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
     }
 
     await recorder.start();
-    if (!mounted) return;
+    if (_disposed) {
+      // The widget was disposed while start() was in flight: nothing will
+      // ever call stop()/cancel() on this recorder otherwise, so tear it
+      // down here rather than leaving it recording forever.
+      unawaited(recorder.cancel());
+      return;
+    }
+    _activeRecorder = recorder;
     setState(() {
       _recording = true;
       _elapsed = Duration.zero;
@@ -292,6 +320,7 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
 
     final recorder = ref.read(voiceRecorderProvider);
     final bytes = await recorder.stop();
+    _activeRecorder = null;
     if (mounted) setState(() => _recording = false);
     if (peerId == null || bytes == null) return;
 
@@ -317,6 +346,7 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
     _timer = null;
     final recorder = ref.read(voiceRecorderProvider);
     await recorder.cancel();
+    _activeRecorder = null;
     if (mounted) setState(() => _recording = false);
   }
 

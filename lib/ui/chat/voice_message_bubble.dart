@@ -1,3 +1,5 @@
+import 'dart:developer' as developer;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -151,10 +153,22 @@ class _Player extends ConsumerWidget {
                     size: 32,
                   ),
                   onPressed: () async {
-                    if (isPlaying) {
-                      await player.pause();
-                    } else {
-                      await player.play(path);
+                    try {
+                      if (isPlaying) {
+                        await player.pause();
+                      } else {
+                        await player.play(path);
+                      }
+                    } catch (e, st) {
+                      // e.g. the underlying file at `path` is gone -- don't
+                      // let an uncaught async exception escape this handler
+                      // (just_audio throws if the file can't be opened).
+                      developer.log(
+                        'VoiceMessageBubble: play/pause failed: $e',
+                        name: 'VoiceMessageBubble',
+                        error: e,
+                        stackTrace: st,
+                      );
                     }
                   },
                 ),

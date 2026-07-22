@@ -59,6 +59,7 @@ class ChatNode {
     int Function()? epochClock,
     int Function()? chatClock,
     Directory? fileDir,
+    FileStorage? fileStorageOverride,
   }) async {
     final identity = await Identity.generate(displayName: name);
     final contacts = InMemoryContactStore();
@@ -78,9 +79,10 @@ class ChatNode {
     );
     await fileTransfer.start();
     final fileRepository = FileRepository(db);
-    final fileStorage = FileStorage(
-      fileDir ?? Directory.systemTemp.createTempSync('chat_service_test_'),
-    );
+    final fileStorage = fileStorageOverride ??
+        FileStorage(
+          fileDir ?? Directory.systemTemp.createTempSync('chat_service_test_'),
+        );
     final chat = ChatService(
       identity: identity,
       router: router,
@@ -111,6 +113,23 @@ class ChatNode {
         db.messages,
       )..where((t) => t.conversationId.equals(conversationId)))
           .get();
+}
+
+/// [FileStorage] test double whose [saveBytes] always throws -- simulates a
+/// disk-full/IO error writing the sender's own outgoing-copy replay file
+/// (see `ChatService.sendFileDm`'s Finding 3 fix: this must never strand
+/// the message row at 'sending').
+class _ThrowingFileStorage extends FileStorage {
+  _ThrowingFileStorage() : super(Directory.systemTemp);
+
+  @override
+  Future<String> saveBytes({
+    required String id,
+    required String name,
+    required Uint8List bytes,
+  }) {
+    throw StateError('simulated disk error writing outgoing copy');
+  }
 }
 
 /// True if [needle] appears contiguously anywhere in [haystack] — used to
@@ -694,6 +713,41 @@ void main() {
       // The message row reflects the failure (not stuck at 'sending'),
       // mirroring sendDm's unknown-key path.
       expect(rows.single.status, 'failed');
+    });
+
+    test(
+        'a sendFileDm whose local outgoing-copy persistence throws (e.g. a '
+        "disk error writing the sender's own replay copy) still marks the "
+        "message 'sent' -- the row is NOT stranded at 'sending' (Finding 3)",
+        () async {
+      final net = InMemoryNetwork();
+      final a = await ChatNode.create(
+        net,
+        'A',
+        fileStorageOverride: _ThrowingFileStorage(),
+      );
+      final b = await ChatNode.create(net, 'B');
+      net.link('A', 'B');
+      await settle();
+
+      final bId = await b.id;
+      final bytes = Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]);
+
+      await a.chat.sendFileDm(
+        to: bId,
+        name: 'voice.m4a',
+        mime: 'audio/mp4',
+        bytes: bytes,
+      );
+      await settle(30);
+
+      final convo = await a.messages.ensureDm(bId);
+      final rows = await a.messagesIn(convo.id);
+      expect(rows, hasLength(1));
+      // The transfer itself isn't affected by the local-copy failure, so
+      // this reaches 'sent' exactly as the happy-path test above does --
+      // the point is it's NOT left at 'sending'.
+      expect(rows.single.status, 'sent');
     });
   });
 }

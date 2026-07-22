@@ -20,6 +20,14 @@ class FakeVoicePlayer implements VoicePlayer {
   int stopCallCount = 0;
   String? lastPlayedPath;
 
+  /// If set, [play] throws this instead of succeeding -- lets a test
+  /// exercise `VoiceMessageBubble`'s play/pause error handling (e.g. the
+  /// underlying file at `path` is gone).
+  Object? playError;
+
+  /// If set, [pause] throws this instead of succeeding.
+  Object? pauseError;
+
   @override
   Duration? duration;
 
@@ -33,6 +41,7 @@ class FakeVoicePlayer implements VoicePlayer {
   Future<void> play(String path) async {
     playCallCount++;
     lastPlayedPath = path;
+    if (playError != null) throw playError!;
     currentPath = path;
     _playingController.add(true);
   }
@@ -40,6 +49,7 @@ class FakeVoicePlayer implements VoicePlayer {
   @override
   Future<void> pause() async {
     pauseCallCount++;
+    if (pauseError != null) throw pauseError!;
     _playingController.add(false);
   }
 

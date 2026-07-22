@@ -163,4 +163,26 @@ void main() {
     await tester.pump();
     expect(player.pauseCallCount, 1);
   });
+
+  testWidgets(
+      'a play() failure (e.g. the underlying file is gone) is caught, not '
+      'thrown -- Finding 5', (tester) async {
+    final player = FakeVoicePlayer()..playError = Exception('file gone');
+    await pump(
+      tester,
+      player: player,
+      row: audioRow(localPath: '/tmp/received/gone.m4a'),
+      isMine: false,
+    );
+
+    final playButton = find.byKey(const Key('voice-play-$messageId'));
+    await tester.tap(playButton);
+    await tester.pump();
+
+    // The tap was attempted and failed inside the player, but nothing
+    // escaped the onPressed handler -- flutter_test would otherwise fail
+    // this test on an uncaught async exception.
+    expect(player.playCallCount, 1);
+    expect(tester.takeException(), isNull);
+  });
 }

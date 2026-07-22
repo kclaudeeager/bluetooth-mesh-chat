@@ -67,7 +67,19 @@ class RecordVoiceRecorder implements VoiceRecorder {
     if (path == null) return null;
     final file = File(path);
     if (!await file.exists()) return null;
-    return file.readAsBytes();
+    final bytes = await file.readAsBytes();
+    // Best-effort cleanup of the recorder-managed temp file -- it's already
+    // been read into [bytes] above (and persisted separately via
+    // `ChatService.sendFileDm`'s own `FileStorage.saveBytes`, if sent), so
+    // nothing else needs this temp copy; a failed delete must not break
+    // stop() itself.
+    try {
+      await file.delete();
+    } catch (_) {
+      // Ignore -- leaking one stray temp file on a delete failure is far
+      // better than throwing out of stop() after already having the bytes.
+    }
+    return bytes;
   }
 
   @override
