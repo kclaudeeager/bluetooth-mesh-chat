@@ -670,10 +670,15 @@ class BleTransport implements Transport {
 
   Future<void> _refreshPeripheralMtu(Central central, PeerId peerId) async {
     try {
-      final length = await _peripheral.getMaximumNotifyLength(central);
+      // Bounded for the same reason as [_refreshCentralMtu]: this is awaited
+      // before the peripheral-side peer is reported connected, so a stalled
+      // notify-length query must not block the link from coming up.
+      final length = await _peripheral
+          .getMaximumNotifyLength(central)
+          .timeout(const Duration(seconds: 3));
       _mtuByPeer[peerId] = length;
     } catch (_) {
-      // Leave the cached/default value in place.
+      // Timed out or failed — leave the cached/default value in place.
     }
   }
 
@@ -850,13 +855,22 @@ class BleTransport implements Transport {
 
   Future<void> _refreshCentralMtu(Peripheral peripheral, PeerId peerId) async {
     try {
-      final length = await _central.getMaximumWriteLength(
-        peripheral,
-        type: GATTCharacteristicWriteType.withResponse,
-      );
+      // Bounded: [_setUpCentralLink] awaits this BEFORE reporting the peer
+      // connected, so a plugin MTU query that stalls would otherwise block
+      // the connect event indefinitely — the mesh would never learn the peer
+      // and every message to it fails as "not in range". The timeout caps
+      // that at 3s; on timeout we keep the default MTU (mtuFor clamps it to a
+      // framable ≥32), so the link still comes up and just uses a safe small
+      // frame size until a later refresh caches the real value.
+      final length = await _central
+          .getMaximumWriteLength(
+            peripheral,
+            type: GATTCharacteristicWriteType.withResponse,
+          )
+          .timeout(const Duration(seconds: 3));
       _mtuByPeer[peerId] = length;
     } catch (_) {
-      // Leave the cached/default value in place.
+      // Timed out or failed — leave the cached/default value in place.
     }
   }
 
