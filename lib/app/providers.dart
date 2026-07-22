@@ -418,8 +418,11 @@ class _ResilientTransport implements Transport {
 ///    file appears in the sender's DM. [FileTransferService] is constructed
 ///    (and started) BEFORE [ChatService] because [ChatService] now takes it
 ///    as a constructor dependency (`sendFileDm`).
-/// 6. construct [ChatService] (injecting the [FileTransferService] from step
-///    5) and `await chatService.start()` (subscribes to `router.delivered`).
+/// 6. construct [ChatService] (injecting the [FileTransferService],
+///    [FileRepository], and [FileStorage] from step 5 -- the latter two so
+///    `sendFileDm` can persist the sender's own outgoing media, see that
+///    method's doc) and `await chatService.start()` (subscribes to
+///    `router.delivered`).
 ///
 /// On dispose, best-effort stops the chat service, file-transfer service,
 /// and router (fire-and-forget: `Ref.onDispose` callbacks are synchronous,
@@ -515,6 +518,8 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
     contacts: contactStore,
     messages: messageRepository,
     fileTransfer: fileTransfer,
+    fileRepository: fileRepository,
+    fileStorage: fileStorage,
   );
   await chatService.start();
 

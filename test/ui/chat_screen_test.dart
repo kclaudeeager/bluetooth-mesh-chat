@@ -1,3 +1,6 @@
+import 'dart:io';
+import 'dart:typed_data';
+
 import 'package:bluetooth_chat/app/providers.dart';
 import 'package:bluetooth_chat/core/file/file_transfer_service.dart';
 import 'package:bluetooth_chat/core/identity/device_id.dart';
@@ -5,6 +8,8 @@ import 'package:bluetooth_chat/core/identity/identity.dart';
 import 'package:bluetooth_chat/core/mesh/contact_store.dart';
 import 'package:bluetooth_chat/core/mesh/mesh_router.dart';
 import 'package:bluetooth_chat/data/app_database.dart' hide Contact;
+import 'package:bluetooth_chat/data/file_repository.dart';
+import 'package:bluetooth_chat/data/file_storage.dart';
 import 'package:bluetooth_chat/data/message_repository.dart';
 import 'package:bluetooth_chat/services/chat_service.dart';
 import 'package:bluetooth_chat/ui/chat/chat_screen.dart';
@@ -30,6 +35,8 @@ class _SpyChatService extends ChatService {
     required super.contacts,
     required super.messages,
     required super.fileTransfer,
+    required super.fileRepository,
+    required super.fileStorage,
   });
 
   DeviceId? lastDmTo;
@@ -37,6 +44,12 @@ class _SpyChatService extends ChatService {
   String? lastNearbyText;
   int sendDmCallCount = 0;
   int sendNearbyCallCount = 0;
+
+  DeviceId? lastFileDmTo;
+  String? lastFileDmName;
+  String? lastFileDmMime;
+  Uint8List? lastFileDmBytes;
+  int sendFileDmCallCount = 0;
 
   @override
   Future<void> sendDm(DeviceId to, String text) async {
@@ -49,6 +62,20 @@ class _SpyChatService extends ChatService {
   Future<void> sendNearby(String text) async {
     sendNearbyCallCount++;
     lastNearbyText = text;
+  }
+
+  @override
+  Future<void> sendFileDm({
+    required DeviceId to,
+    required String name,
+    required String mime,
+    required Uint8List bytes,
+  }) async {
+    sendFileDmCallCount++;
+    lastFileDmTo = to;
+    lastFileDmName = name;
+    lastFileDmMime = mime;
+    lastFileDmBytes = bytes;
   }
 }
 
@@ -72,6 +99,10 @@ Future<_SpyChatService> _buildSpy() async {
     contacts: contacts,
     messages: messages,
     fileTransfer: fileTransfer,
+    fileRepository: FileRepository(AppDatabase(NativeDatabase.memory())),
+    fileStorage: FileStorage(
+      Directory.systemTemp.createTempSync('chat_screen_test_spy_'),
+    ),
   );
 }
 

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:bluetooth_chat/core/crypto/crypto_box.dart';
@@ -15,6 +16,7 @@ import 'package:bluetooth_chat/core/protocol/packet_builder.dart';
 import 'package:bluetooth_chat/core/protocol/packet_codec.dart';
 import 'package:bluetooth_chat/data/app_database.dart';
 import 'package:bluetooth_chat/data/file_repository.dart';
+import 'package:bluetooth_chat/data/file_storage.dart';
 import 'package:bluetooth_chat/data/message_repository.dart';
 import 'package:bluetooth_chat/services/chat_service.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
@@ -35,6 +37,8 @@ class ChatNode {
   final AppDatabase db;
   final MessageRepository messages;
   final FileTransferService fileTransfer;
+  final FileRepository fileRepository;
+  final FileStorage fileStorage;
   final ChatService chat;
 
   ChatNode._(
@@ -44,6 +48,8 @@ class ChatNode {
     this.db,
     this.messages,
     this.fileTransfer,
+    this.fileRepository,
+    this.fileStorage,
     this.chat,
   );
 
@@ -52,6 +58,7 @@ class ChatNode {
     String name, {
     int Function()? epochClock,
     int Function()? chatClock,
+    Directory? fileDir,
   }) async {
     final identity = await Identity.generate(displayName: name);
     final contacts = InMemoryContactStore();
@@ -70,16 +77,32 @@ class ChatNode {
       contacts: contacts,
     );
     await fileTransfer.start();
+    final fileRepository = FileRepository(db);
+    final fileStorage = FileStorage(
+      fileDir ?? Directory.systemTemp.createTempSync('chat_service_test_'),
+    );
     final chat = ChatService(
       identity: identity,
       router: router,
       contacts: contacts,
       messages: messages,
       fileTransfer: fileTransfer,
+      fileRepository: fileRepository,
+      fileStorage: fileStorage,
       clock: chatClock,
     );
     await chat.start();
-    return ChatNode._(identity, router, contacts, db, messages, fileTransfer, chat);
+    return ChatNode._(
+      identity,
+      router,
+      contacts,
+      db,
+      messages,
+      fileTransfer,
+      fileRepository,
+      fileStorage,
+      chat,
+    );
   }
 
   Future<DeviceId> get id => identity.deviceId;
@@ -436,6 +459,10 @@ void main() {
           contacts: contacts,
           messages: bobMessages,
           fileTransfer: fileTransfer,
+          fileRepository: FileRepository(bobDb),
+          fileStorage: FileStorage(
+            Directory.systemTemp.createTempSync('chat_service_test_bob_'),
+          ),
         );
         await chat.start();
         net.link('RAW', transportName);
@@ -626,6 +653,15 @@ void main() {
       final bProgress = await _waitForFileComplete(b.fileTransfer, fileIdBytes);
       expect(bProgress.state, TransferState.complete);
       expect(bProgress.direction, TransferDirection.incoming);
+
+      // A's own outgoing copy was persisted to disk (foundational fix so a
+      // sender can replay/preview their own sent media) -- the `files` row's
+      // localPath is set and the bytes on disk match what was sent.
+      final aFileRow = await a.fileRepository.byId(rows.single.fileId!);
+      expect(aFileRow, isNotNull);
+      expect(aFileRow!.localPath, isNotNull);
+      final onDisk = await File(aFileRow.localPath!).readAsBytes();
+      expect(onDisk, equals(bytes));
     });
 
     test('sendFileDm to a contact whose X25519 key is unknown still creates '

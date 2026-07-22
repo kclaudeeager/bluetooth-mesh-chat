@@ -14,6 +14,7 @@ import '../core/mesh/contact_store.dart';
 import '../core/mesh/mesh_router.dart';
 import '../core/protocol/packet.dart';
 import '../data/file_repository.dart';
+import '../data/file_storage.dart';
 import '../data/message_repository.dart';
 
 /// Wires Phase 1's `CryptoBox` E2E encryption into the live message flow
@@ -59,6 +60,8 @@ class ChatService {
   final ContactStore contacts;
   final MessageRepository messages;
   final FileTransferService fileTransfer;
+  final FileRepository fileRepository;
+  final FileStorage fileStorage;
   final CryptoBox crypto;
   final int Function() _clock;
 
@@ -68,12 +71,20 @@ class ChatService {
   /// [clock] returns unix-epoch **seconds** (matching `Packet.timestamp`'s
   /// unit and `PacketBuilder`'s default clock) — defaults to wall-clock
   /// time. Tests may inject a deterministic clock.
+  ///
+  /// [fileRepository]/[fileStorage] are injected (rather than this class
+  /// constructing its own) so [sendFileDm] can persist the sender's own
+  /// outgoing media to disk on the same `FileStorage`/`FileRepository`
+  /// instances the composition root uses for incoming files — see
+  /// [sendFileDm]'s doc.
   ChatService({
     required this.identity,
     required this.router,
     required this.contacts,
     required this.messages,
     required this.fileTransfer,
+    required this.fileRepository,
+    required this.fileStorage,
     CryptoBox? crypto,
     int Function()? clock,
   })  : crypto = crypto ?? CryptoBox(),
@@ -193,6 +204,20 @@ class ChatService {
   /// already marks the transfer `failed` and sends nothing (no plaintext
   /// fallback — same posture as `sendDm`); the message row is still created
   /// so the failure is visible in the chat via the file card's failed state.
+  ///
+  /// ## Persisting the sender's own outgoing copy
+  ///
+  /// Beyond the encrypted transfer, [bytes] are ALSO written to disk locally
+  /// via [fileStorage.saveBytes] and recorded via
+  /// [fileRepository.saveOutgoingCopy] — this is what lets the sender
+  /// themselves replay a voice note or preview a photo they just sent (a
+  /// `FileRow`/`VoiceMessageBubble` otherwise only ever gets a `localPath`
+  /// for an INCOMING file). This happens unconditionally (even if the
+  /// transfer above failed) since the bytes are already in hand locally
+  /// regardless of whether they reached the peer. See
+  /// `FileRepository.saveOutgoingCopy`'s doc for why it's safe to call this
+  /// in any order relative to the composition root's
+  /// `fileTransfer.events` -> `FileRepository.upsert` listener.
   Future<void> sendFileDm({
     required DeviceId to,
     required String name,
@@ -216,6 +241,20 @@ class ChatService {
       fileId: fileId,
       id: fileId,
     );
+
+    final localPath = await fileStorage.saveBytes(
+      id: fileId,
+      name: name,
+      bytes: bytes,
+    );
+    await fileRepository.saveOutgoingCopy(
+      id: fileId,
+      name: name,
+      mime: mime,
+      size: bytes.length,
+      localPath: localPath,
+    );
+
     // Move the row off appendOutgoing's default 'sending' status, mirroring
     // sendDm — otherwise the Chats-tab row's DeliveryTick shows a perpetual
     // clock even after the file has sent or failed. FileTransferService.
