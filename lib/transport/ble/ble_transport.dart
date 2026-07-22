@@ -309,33 +309,58 @@ class BleTransport implements Transport {
     }
     _started = true;
 
-    _subscriptions.addAll([
-      _central.discovered.listen(_onDiscovered),
-      _central.connectionStateChanged.listen(_onCentralConnectionStateChanged),
-      _central.characteristicNotified.listen(_onCharacteristicNotified),
-      _peripheral.connectionStateChanged.listen(
-        _onPeripheralConnectionStateChanged,
-      ),
-      _peripheral.characteristicWriteRequested.listen(
-        _onCharacteristicWriteRequested,
-      ),
-      _peripheral.characteristicNotifyStateChanged.listen(
-        _onNotifyStateChanged,
-      ),
-    ]);
-
+    // Everything from subscription registration through the poweredOn gate
+    // runs inside this try so that a throw ANYWHERE in startup lands a
+    // visible `[start] aborting` line on the in-app diagnostics panel
+    // (with the exception + stack). Registering the manager event
+    // subscriptions used to sit OUTSIDE the try: if any stream getter or
+    // `.listen` threw there, start() failed silently — the device log
+    // dead-ended right after the UUID line with no clue why. The
+    // fine-grained `[start] ...` markers below pinpoint exactly which step
+    // stalls on the next device capture.
     try {
+      _log('[start] registering event subscriptions');
+      _subscriptions.addAll([
+        _central.discovered.listen(_onDiscovered),
+        _central.connectionStateChanged.listen(
+          _onCentralConnectionStateChanged,
+        ),
+        _central.characteristicNotified.listen(_onCharacteristicNotified),
+        _peripheral.connectionStateChanged.listen(
+          _onPeripheralConnectionStateChanged,
+        ),
+        _peripheral.characteristicWriteRequested.listen(
+          _onCharacteristicWriteRequested,
+        ),
+        _peripheral.characteristicNotifyStateChanged.listen(
+          _onNotifyStateChanged,
+        ),
+      ]);
+      _log('[start] event subscriptions registered');
+
       // Gate scan/advertise/addService on BOTH managers reaching
       // poweredOn — see class doc, "Gating on poweredOn" — this is the fix
       // for the iOS symptom of Bluetooth permission never being requested
-      // and no discovery ever happening.
+      // and no discovery ever happening. The timeout converts a manager
+      // that never leaves `unknown` (a silent forever-hang) into a logged,
+      // actionable failure naming each manager's last-seen state.
+      _log('[start] entering poweredOn wait (timeout 12s)');
       await Future.wait([
         _waitForPoweredOn(_central, 'central'),
         _waitForPoweredOn(_peripheral, 'peripheral'),
-      ]);
+      ]).timeout(
+        const Duration(seconds: 12),
+        onTimeout: () {
+          final msg =
+              'BleTransport: managers did not reach poweredOn within 12s '
+              '(central=${_central.state} peripheral=${_peripheral.state})';
+          _log('[start] poweredOn wait TIMED OUT: $msg');
+          throw TimeoutException(msg);
+        },
+      );
     } catch (e, st) {
       _log(
-        '[start] aborting: a manager did not reach poweredOn: $e',
+        '[start] aborting: startup failed before scan/advertise: $e',
         error: e,
         stackTrace: st,
       );
