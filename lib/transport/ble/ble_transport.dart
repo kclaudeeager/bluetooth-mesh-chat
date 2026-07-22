@@ -388,26 +388,44 @@ class BleTransport implements Transport {
       }
       _log('[start] event subscriptions registered');
 
-      // Gate scan/advertise/addService on BOTH managers reaching
-      // poweredOn — see class doc, "Gating on poweredOn" — this is the fix
-      // for the iOS symptom of Bluetooth permission never being requested
-      // and no discovery ever happening. The timeout converts a manager
-      // that never leaves `unknown` (a silent forever-hang) into a logged,
-      // actionable failure naming each manager's last-seen state.
-      _log('[start] entering poweredOn wait (timeout 12s)');
-      await Future.wait([
+      // Wait for BOTH managers to reach poweredOn before scan/advertise (see
+      // class doc, "Gating on poweredOn"). CRITICAL: do NOT hard-abort when
+      // this is slow. The plugin creates the CBManagers lazily and they sit at
+      // `unknown` until iOS resolves Bluetooth AUTHORIZATION — on a fresh
+      // install that only happens once the user answers the permission prompt,
+      // which can be well after launch. A hard timeout here previously aborted
+      // the WHOLE transport at 12s, leaving it permanently dead even after the
+      // user granted Bluetooth (the "device not in range" bug). Now we keep
+      // waiting: `_waitForPoweredOn` still throws promptly for the genuinely
+      // terminal states (poweredOff / unauthorized / unsupported), which DO
+      // abort in the catch below; only `unknown` keeps waiting. The outer
+      // `_ResilientTransport` timeout still lets the app reach Home meanwhile,
+      // and once poweredOn arrives the scan/advertise below runs — the link
+      // comes up with no app restart needed.
+      _log('[start] entering poweredOn wait');
+      final poweredOn = Future.wait([
         _waitForPoweredOn(_central, 'central'),
         _waitForPoweredOn(_peripheral, 'peripheral'),
-      ]).timeout(
-        const Duration(seconds: 12),
-        onTimeout: () {
-          final msg =
-              'BleTransport: managers did not reach poweredOn within 12s '
-              '(central=${_central.state} peripheral=${_peripheral.state})';
-          _log('[start] poweredOn wait TIMED OUT: $msg');
-          throw TimeoutException(msg);
-        },
+      ]);
+      // Diagnostic ONLY: log if poweredOn is slow, via a SEPARATE derived
+      // future so a swallowed timeout here can never abort the real wait.
+      unawaited(
+        poweredOn.timeout(const Duration(seconds: 12)).then(
+          (_) {},
+          onError: (Object e) {
+            if (e is TimeoutException) {
+              _log(
+                '[start] still waiting for poweredOn after 12s '
+                '(central=${_central.state} peripheral=${_peripheral.state}) — '
+                'Bluetooth may be off or its permission not yet granted; the '
+                'transport will start automatically once it is authorized/on',
+              );
+            }
+            // Terminal-state errors are logged + handled by `await poweredOn`.
+          },
+        ),
       );
+      await poweredOn;
     } catch (e, st) {
       _log(
         '[start] aborting: startup failed before scan/advertise: $e',
@@ -420,6 +438,13 @@ class BleTransport implements Transport {
       }
       _subscriptions.clear();
       rethrow;
+    }
+
+    // stop() may have run while we were waiting for poweredOn (the wait is now
+    // unbounded for the `unknown` case). If so, don't bring the radio up.
+    if (!_started) {
+      _log('[start] stopped during poweredOn wait; skipping scan/advertise');
+      return;
     }
 
     _log(
