@@ -129,8 +129,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
 
     setState(() => _sending = true);
     try {
+      // Downscale + compress at capture time. Full-resolution phone photos
+      // are several MB, which over the chunked BLE mesh would take minutes;
+      // capping the long edge at 1600px + JPEG q85 brings a photo down to a
+      // few hundred KB while staying perfectly legible on a phone screen.
       final shot = await ImagePicker().pickImage(
         source: ImageSource.camera,
+        maxWidth: 1600,
+        maxHeight: 1600,
         imageQuality: 85,
       );
       if (shot == null) return;
