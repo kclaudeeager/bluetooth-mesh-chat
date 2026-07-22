@@ -320,22 +320,54 @@ class BleTransport implements Transport {
     // stalls on the next device capture.
     try {
       _log('[start] registering event subscriptions');
-      _subscriptions.addAll([
-        _central.discovered.listen(_onDiscovered),
+      _subscriptions.add(_central.discovered.listen(_onDiscovered));
+      _subscriptions.add(
         _central.connectionStateChanged.listen(
           _onCentralConnectionStateChanged,
         ),
+      );
+      _subscriptions.add(
         _central.characteristicNotified.listen(_onCharacteristicNotified),
-        _peripheral.connectionStateChanged.listen(
-          _onPeripheralConnectionStateChanged,
-        ),
+      );
+      _subscriptions.add(
         _peripheral.characteristicWriteRequested.listen(
           _onCharacteristicWriteRequested,
         ),
+      );
+      _subscriptions.add(
         _peripheral.characteristicNotifyStateChanged.listen(
           _onNotifyStateChanged,
         ),
-      ]);
+      );
+      // PeripheralManager.connectionStateChanged is UNIMPLEMENTED on Darwin
+      // (iOS/macOS): the plugin throws UnsupportedError the moment this
+      // stream is accessed (bluetooth_low_energy_darwin
+      // peripheral_manager_impl.dart — CBPeripheralManager exposes no
+      // per-central connection state). This single unguarded access WAS the
+      // "authorized on both devices but neither ever discovers" bug: it threw
+      // during startup and aborted start() before any advertise/scan, so iOS
+      // never actually ran the transport. On iOS the peripheral learns a
+      // central connected/disconnected from characteristicNotifyStateChanged
+      // (didSubscribe/didUnsubscribe — fired on ungraceful disconnect too,
+      // handled in _onNotifyStateChanged), so skipping this stream there
+      // loses nothing. Guard it per-stream so an unsupported platform
+      // degrades gracefully instead of taking down all of start(); Android,
+      // where the stream IS supported, still gets the extra disconnect
+      // signal.
+      try {
+        _subscriptions.add(
+          _peripheral.connectionStateChanged.listen(
+            _onPeripheralConnectionStateChanged,
+          ),
+        );
+        _log('[start] peripheral.connectionStateChanged subscribed');
+      } on UnsupportedError catch (e) {
+        _log(
+          '[start] peripheral.connectionStateChanged unsupported on this '
+          'platform ($e) — relying on notify subscribe/unsubscribe for '
+          'peripheral-side peer connect/disconnect',
+        );
+      }
       _log('[start] event subscriptions registered');
 
       // Gate scan/advertise/addService on BOTH managers reaching
