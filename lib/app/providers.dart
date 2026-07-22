@@ -32,6 +32,8 @@ import 'dart:developer' as developer;
 import 'dart:io' show Platform;
 import 'dart:typed_data';
 
+import 'package:bluetooth_low_energy/bluetooth_low_energy.dart'
+    show BluetoothLowEnergyState;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
@@ -164,6 +166,34 @@ final transportProvider = Provider<Transport>((ref) {
   }
   return NullTransport();
 });
+
+/// Live BLE radio state (permission + power), for the Home screen's
+/// Bluetooth status banner.
+///
+/// This is deliberately a thin passthrough of [BleTransport.state]/
+/// [BleTransport.stateChanged] -- it reflects the *radio's* live state
+/// (updates immediately if the user flips Bluetooth off/on, or grants/denies
+/// the permission, while the app is running), which is a different signal
+/// from [bluetoothAvailableProvider] (a one-shot snapshot of whether
+/// `BleTransport.start()` came up at composition time, taken once and never
+/// updated afterwards). The status banner wants the former: an always-live
+/// indication, not a boot-time snapshot.
+///
+/// Yields `null` when [transportProvider] isn't a [BleTransport] at all
+/// (desktop/web, and the `flutter test` host platform where
+/// [transportProvider] always resolves to [NullTransport]) -- there is no
+/// radio to report on, and the UI treats `null` the same as "unavailable".
+final bleRadioStateProvider = StreamProvider<BluetoothLowEnergyState?>((
+  ref,
+) async* {
+  final transport = ref.watch(transportProvider);
+  if (transport is! BleTransport) {
+    yield null;
+    return;
+  }
+  yield transport.state;
+  yield* transport.stateChanged;
+}, retry: _noRetry);
 
 /// Holds every object [chatSystemProvider] constructs, once fully wired and
 /// started. UI code (Phase 2b) reads from this (directly, or via the
