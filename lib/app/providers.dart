@@ -54,6 +54,8 @@ import '../data/message_repository.dart';
 import '../services/chat_service.dart';
 import '../services/identity_store.dart';
 import '../services/permissions.dart';
+import '../services/voice_player.dart';
+import '../services/voice_recorder.dart';
 import '../transport/ble/ble_log.dart';
 import '../transport/ble/ble_transport.dart';
 import 'null_transport.dart';
@@ -227,6 +229,32 @@ final bleRadioStateProvider = StreamProvider<BluetoothLowEnergyState?>((
 /// they never depend on (or leak state into/out of) the process-wide
 /// singleton.
 final bleLogSinkProvider = Provider<BleLogSink>((ref) => BleLogSink.instance);
+
+/// The injectable voice-recording engine (see `lib/services/voice_recorder
+/// .dart`) backing the mic recording UI in `_ChatInputRow`
+/// (chat_screen.dart).
+///
+/// The real app uses [RecordVoiceRecorder] (backed by the `record` plugin).
+/// Widget tests override this with a fake so recording UI tests never touch
+/// the real plugin, which isn't available under `flutter test`'s host
+/// platform.
+final voiceRecorderProvider = Provider<VoiceRecorder>((ref) {
+  return RecordVoiceRecorder();
+});
+
+/// The injectable voice-playback engine (see `lib/services/voice_player
+/// .dart`) backing `VoiceMessageBubble`. A single shared instance -- only
+/// one voice note plays at a time (see [VoicePlayer.currentPath]'s doc).
+///
+/// The real app uses [JustAudioVoicePlayer] (backed by the `just_audio`
+/// plugin). Widget tests override this with a fake so playback UI tests
+/// never touch the real plugin, which isn't available under `flutter
+/// test`'s host platform.
+final voicePlayerProvider = Provider<VoicePlayer>((ref) {
+  final player = JustAudioVoicePlayer();
+  ref.onDispose(() => unawaited(player.dispose()));
+  return player;
+});
 
 /// Reactive view of [bleLogSinkProvider]'s current log lines: yields the
 /// sink's current snapshot immediately, then re-yields the full snapshot
