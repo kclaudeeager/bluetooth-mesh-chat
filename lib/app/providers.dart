@@ -474,10 +474,16 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
       }());
     },
   );
-  fileTransfer.events.listen((p) => unawaited(fileRepository.upsert(p)));
+  // Persist every progress/state update. Capture the subscription so it can
+  // be cancelled on dispose — matching ChatService's own subscription
+  // management (chat_service.dart) rather than leaving a listener dangling on
+  // the broadcast controller.
+  final fileEventsSub =
+      fileTransfer.events.listen((p) => unawaited(fileRepository.upsert(p)));
   await fileTransfer.start();
 
   ref.onDispose(() {
+    unawaited(fileEventsSub.cancel());
     unawaited(chatService.stop());
     unawaited(fileTransfer.stop());
     unawaited(router.stop());

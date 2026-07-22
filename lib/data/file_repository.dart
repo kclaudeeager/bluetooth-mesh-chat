@@ -64,13 +64,6 @@ class FileRepository {
     );
   }
 
-  /// Sets the SHA-256 hex digest for [id]. No-op if [id] has no row.
-  Future<void> setSha256(String id, String sha256Hex) {
-    return (_db.update(_db.files)..where((t) => t.id.equals(id))).write(
-      FilesCompanion(sha256: Value(sha256Hex)),
-    );
-  }
-
   /// Looks up a single file row by its primary-key [id]. Returns `null` if
   /// no such file exists.
   Future<FileRow?> byId(String id) {
