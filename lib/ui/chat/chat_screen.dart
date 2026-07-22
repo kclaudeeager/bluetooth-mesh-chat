@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -7,6 +9,7 @@ import '../../core/identity/device_id.dart';
 import '../../data/app_database.dart' hide Contact;
 import 'file_card.dart';
 import 'message_bubble.dart';
+import 'voice_message_bubble.dart';
 
 /// One conversation's message list + input row.
 ///
@@ -159,7 +162,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                     final message = messages[index];
                     final isMine = myId != null && message.senderId == myId.hex;
                     if (message.kind == 'file') {
-                      return FileCard(message: message, isMine: isMine);
+                      return _FileMessage(message: message, isMine: isMine);
                     }
                     return MessageBubble(message: message, isMine: isMine);
                   },
@@ -173,6 +176,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             sending: _sending,
             onSend: _send,
             onAttach: widget.peerId == null ? null : _attach,
+            peerId: widget.peerId,
           ),
         ],
       ),
@@ -180,12 +184,46 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   }
 }
 
-class _ChatInputRow extends StatelessWidget {
+/// Renders one `kind:'file'` chat message: an `audio/*` file (a voice note
+/// -- see the P3 Task 6 brief) as a [VoiceMessageBubble], anything else as
+/// the existing [FileCard].
+///
+/// The mime lives on the `files` row, not the `Message` itself, so this
+/// watches `fileTransferProgressProvider(fileId)` just to read `mime` and
+/// pick the right child -- [FileCard]/[VoiceMessageBubble] each watch the
+/// same (family-cached, so this isn't a second subscription) provider again
+/// for their own rendering. Before any row exists yet (e.g. the brief
+/// instant between `sendFileDm` creating the message and the transfer's
+/// first progress event landing), this falls back to [FileCard] -- the same
+/// "no row yet" placeholder it already shows for a non-audio file.
+class _FileMessage extends ConsumerWidget {
+  const _FileMessage({required this.message, required this.isMine});
+
+  final Message message;
+  final bool isMine;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final fileId = message.fileId;
+    final rowAsync = fileId == null
+        ? const AsyncValue<FileRow?>.data(null)
+        : ref.watch(fileTransferProgressProvider(fileId));
+
+    final mime = rowAsync.value?.mime;
+    if (mime != null && mime.startsWith('audio/')) {
+      return VoiceMessageBubble(message: message, isMine: isMine);
+    }
+    return FileCard(message: message, isMine: isMine);
+  }
+}
+
+class _ChatInputRow extends ConsumerStatefulWidget {
   const _ChatInputRow({
     required this.controller,
     required this.sending,
     required this.onSend,
     this.onAttach,
+    this.peerId,
   });
 
   final TextEditingController controller;
@@ -197,26 +235,148 @@ class _ChatInputRow extends StatelessWidget {
   /// Task 5 brief), in which case no attach button is shown at all.
   final VoidCallback? onAttach;
 
+  /// Non-null for a DM -- gates the mic button (voice notes are DM-only,
+  /// same posture as [onAttach]/file send) and is who `sendFileDm` targets.
+  final DeviceId? peerId;
+
+  @override
+  ConsumerState<_ChatInputRow> createState() => _ChatInputRowState();
+}
+
+class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
+  bool _recording = false;
+  Duration _elapsed = Duration.zero;
+  Timer? _timer;
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _startRecording() async {
+    final peerId = widget.peerId;
+    if (peerId == null || widget.sending || _recording) return;
+
+    final recorder = ref.read(voiceRecorderProvider);
+    final hasPermission = await recorder.hasPermission();
+    if (!hasPermission) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Microphone permission is required to record a voice message.',
+            ),
+          ),
+        );
+      }
+      return;
+    }
+
+    await recorder.start();
+    if (!mounted) return;
+    setState(() {
+      _recording = true;
+      _elapsed = Duration.zero;
+    });
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      setState(() => _elapsed += const Duration(seconds: 1));
+    });
+  }
+
+  Future<void> _stopAndSend() async {
+    final peerId = widget.peerId;
+    _timer?.cancel();
+    _timer = null;
+
+    final recorder = ref.read(voiceRecorderProvider);
+    final bytes = await recorder.stop();
+    if (mounted) setState(() => _recording = false);
+    if (peerId == null || bytes == null) return;
+
+    try {
+      final chatService = await ref.read(chatServiceProvider.future);
+      await chatService.sendFileDm(
+        to: peerId,
+        name: 'voice-${DateTime.now().millisecondsSinceEpoch}.m4a',
+        mime: 'audio/mp4',
+        bytes: bytes,
+      );
+    } catch (_) {
+      // Mirrors _ChatScreenState._attach's posture: a failure dispatching
+      // the send has no persisted row to show a status on if it happens
+      // before sendFileDm's own message row is created; a failure inside
+      // sendFileDm itself still leaves a message row the (voice) file
+      // card's failed state will reflect.
+    }
+  }
+
+  Future<void> _cancelRecording() async {
+    _timer?.cancel();
+    _timer = null;
+    final recorder = ref.read(voiceRecorderProvider);
+    await recorder.cancel();
+    if (mounted) setState(() => _recording = false);
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (_recording) {
+      return SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+          child: Row(
+            children: [
+              IconButton(
+                key: const Key('chat-recording-cancel-button'),
+                onPressed: _cancelRecording,
+                icon: const Icon(Icons.delete_outline),
+              ),
+              Expanded(
+                child: Center(
+                  child: Text(
+                    _formatElapsed(_elapsed),
+                    key: const Key('chat-recording-timer'),
+                  ),
+                ),
+              ),
+              IconButton(
+                key: const Key('chat-recording-stop-button'),
+                onPressed: _stopAndSend,
+                icon: const Icon(Icons.stop_circle),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
     return SafeArea(
       top: false,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
         child: Row(
           children: [
-            if (onAttach != null)
+            if (widget.onAttach != null)
               IconButton(
                 key: const Key('chat-attach-button'),
-                onPressed: sending ? null : onAttach,
+                onPressed: widget.sending ? null : widget.onAttach,
                 icon: const Icon(Icons.attach_file),
+              ),
+            if (widget.peerId != null)
+              IconButton(
+                key: const Key('chat-mic-button'),
+                onPressed: widget.sending ? null : _startRecording,
+                icon: const Icon(Icons.mic),
               ),
             Expanded(
               child: TextField(
                 key: const Key('chat-input-field'),
-                controller: controller,
+                controller: widget.controller,
                 textInputAction: TextInputAction.send,
-                onSubmitted: (_) => onSend(),
+                onSubmitted: (_) => widget.onSend(),
                 decoration: const InputDecoration(
                   hintText: 'Message',
                   isDense: true,
@@ -233,8 +393,8 @@ class _ChatInputRow extends StatelessWidget {
             const SizedBox(width: 8),
             IconButton(
               key: const Key('chat-send-button'),
-              onPressed: sending ? null : onSend,
-              icon: sending
+              onPressed: widget.sending ? null : widget.onSend,
+              icon: widget.sending
                   ? const SizedBox(
                       width: 20,
                       height: 20,
@@ -247,6 +407,13 @@ class _ChatInputRow extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Formats [d] as a bare `m:ss` elapsed-recording label (e.g. `0:07`).
+String _formatElapsed(Duration d) {
+  final minutes = d.inMinutes;
+  final seconds = d.inSeconds % 60;
+  return '$minutes:${seconds.toString().padLeft(2, '0')}';
 }
 
 /// Friendly fallback for a `conversationMessagesProvider` `AsyncError` --

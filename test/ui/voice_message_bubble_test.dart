@@ -1,0 +1,166 @@
+import 'package:bluetooth_chat/app/providers.dart';
+import 'package:bluetooth_chat/data/app_database.dart' hide Contact;
+import 'package:bluetooth_chat/ui/chat/voice_message_bubble.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../support/fake_voice_player.dart';
+
+/// Widget tests for [VoiceMessageBubble], driven purely by overriding
+/// `fileTransferProgressProvider(fileId)` and `voicePlayerProvider` -- never
+/// the real `just_audio` plugin, per the P3 Task 6 brief. Each test crafts
+/// an audio [FileRow] fixture for one transfer state and asserts the
+/// matching play/receiving sub-widgets.
+void main() {
+  const messageId = 'vmsg-1';
+  const fileId = 'voicefeed';
+
+  Message message() => Message(
+        id: messageId,
+        conversationId: 'dm:peer',
+        senderId: 'sender-hex',
+        kind: 'file',
+        body: 'voice-123.m4a',
+        fileId: fileId,
+        status: 'sent',
+        createdAt: 1000,
+      );
+
+  Future<void> pump(
+    WidgetTester tester, {
+    required FileRow? row,
+    required FakeVoicePlayer player,
+    bool isMine = true,
+  }) async {
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          fileTransferProgressProvider(
+            fileId,
+          ).overrideWith((ref) => Stream.value(row)),
+          voicePlayerProvider.overrideWithValue(player),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: VoiceMessageBubble(message: message(), isMine: isMine),
+          ),
+        ),
+      ),
+    );
+    // Not pumpAndSettle: the receiving state renders an indeterminate
+    // CircularProgressIndicator that animates forever. A couple of plain
+    // pumps flush the StreamProvider's first (synchronous) emission.
+    await tester.pump();
+    await tester.pump();
+  }
+
+  FileRow audioRow({
+    String? localPath,
+    String state = 'complete',
+    String direction = 'incoming',
+    int bytesTransferred = 2048,
+  }) {
+    return FileRow(
+      id: fileId,
+      name: 'voice-123.m4a',
+      mime: 'audio/mp4',
+      size: 2048,
+      sha256: '',
+      localPath: localPath,
+      direction: direction,
+      state: state,
+      bytesTransferred: bytesTransferred,
+    );
+  }
+
+  testWidgets(
+      'a complete audio row with a localPath shows a play button; tapping it '
+      'calls the player.play with that path', (tester) async {
+    final player = FakeVoicePlayer();
+    await pump(
+      tester,
+      player: player,
+      row: audioRow(localPath: '/tmp/received/voice-123.m4a'),
+      isMine: false,
+    );
+
+    final playButton = find.byKey(const Key('voice-play-$messageId'));
+    expect(playButton, findsOneWidget);
+
+    await tester.tap(playButton);
+    await tester.pump();
+
+    expect(player.playCallCount, 1);
+    expect(player.lastPlayedPath, '/tmp/received/voice-123.m4a');
+  });
+
+  testWidgets(
+      'an outgoing complete audio row with a localPath ALSO shows a play '
+      'button (sender can replay their own voice note)', (tester) async {
+    final player = FakeVoicePlayer();
+    await pump(
+      tester,
+      player: player,
+      row: audioRow(
+        localPath: '/tmp/received/voice-out.m4a',
+        direction: 'outgoing',
+      ),
+      isMine: true,
+    );
+
+    expect(find.byKey(const Key('voice-play-$messageId')), findsOneWidget);
+  });
+
+  testWidgets(
+      'a transferring row with no localPath shows the receiving placeholder, '
+      'not a play button', (tester) async {
+    final player = FakeVoicePlayer();
+    await pump(
+      tester,
+      player: player,
+      row: audioRow(
+        localPath: null,
+        state: 'transferring',
+        direction: 'incoming',
+        bytesTransferred: 500,
+      ),
+    );
+
+    expect(find.byKey(const Key('voice-play-$messageId')), findsNothing);
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(find.textContaining('Receiving'), findsOneWidget);
+  });
+
+  testWidgets('a null row (no transfer yet) shows the receiving placeholder',
+      (tester) async {
+    final player = FakeVoicePlayer();
+    await pump(tester, player: player, row: null);
+
+    expect(find.byKey(const Key('voice-play-$messageId')), findsNothing);
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+  });
+
+  testWidgets(
+      'tapping play then pause toggles the icon and calls player.pause',
+      (tester) async {
+    final player = FakeVoicePlayer();
+    await pump(
+      tester,
+      player: player,
+      row: audioRow(localPath: '/tmp/received/voice-123.m4a'),
+      isMine: false,
+    );
+
+    final playButton = find.byKey(const Key('voice-play-$messageId'));
+    await tester.tap(playButton);
+    await tester.pump();
+    expect(player.playCallCount, 1);
+
+    // Now playing (currentPath == this path, playingStream emitted true) --
+    // tapping again pauses.
+    await tester.tap(playButton);
+    await tester.pump();
+    expect(player.pauseCallCount, 1);
+  });
+}

@@ -1,26 +1,32 @@
+import 'dart:io';
+import 'dart:typed_data';
+
 import 'package:record/record.dart';
 
 /// Injectable interface over an audio-recording engine, so the mic
 /// recording UI (`_ChatInputRow` in `lib/ui/chat/chat_screen.dart`) and its
 /// widget tests depend on this abstraction rather than the real `record`
 /// plugin -- which isn't available under `flutter test`'s host platform.
+///
+/// The recorder owns the file lifecycle end to end: it picks its own temp
+/// path in [start] and reads the recorded bytes back in [stop]. Keeping the
+/// real `dart:io` file read INSIDE the (fakeable) recorder -- rather than in
+/// the widget -- is deliberate: a real `File.readAsBytes()` future created
+/// from a widget callback never completes under `flutter_test`'s fake-async
+/// zone, so a widget that read the file itself couldn't be widget-tested
+/// without touching disk. With the read behind this interface, tests
+/// override the recorder with a fake that just returns bytes.
 abstract class VoiceRecorder {
   /// Checks (and, per `record`'s own default, requests if not yet decided)
   /// microphone permission.
   Future<bool> hasPermission();
 
-  /// Starts recording to [path] (an m4a/AAC file). The caller is
-  /// responsible for choosing a writable location -- e.g. a temp file via
-  /// `dart:io`'s `Directory.systemTemp`, deliberately NOT `path_provider`,
-  /// so choosing it stays free of any platform-channel dependency beyond
-  /// the recorder itself (this is what keeps the recording UI's widget
-  /// tests from ever touching a real plugin).
-  Future<void> start(String path);
+  /// Starts recording to a recorder-managed temp file (m4a/AAC).
+  Future<void> start();
 
-  /// Stops the current recording and returns the path it was written to
-  /// (the same [path] passed to [start]), or `null` if nothing was
-  /// recording.
-  Future<String?> stop();
+  /// Stops the current recording and returns its bytes (read back from the
+  /// recorder's own file), or `null` if nothing was recording.
+  Future<Uint8List?> stop();
 
   /// Stops and discards the current recording -- no file is left behind.
   Future<void> cancel();
@@ -30,26 +36,39 @@ abstract class VoiceRecorder {
 
 /// [VoiceRecorder] implementation backed by the real `record` plugin's
 /// [AudioRecorder], encoding to AAC-LC in an MPEG-4 container (the `.m4a` /
-/// `audio/mp4` voice notes ride to `ChatService.sendFileDm` as -- see
-/// `_ChatInputRow` in chat_screen.dart).
+/// `audio/mp4` voice notes that `_ChatInputRow` sends via
+/// `ChatService.sendFileDm`).
 class RecordVoiceRecorder implements VoiceRecorder {
   RecordVoiceRecorder() : _recorder = AudioRecorder();
 
   final AudioRecorder _recorder;
+  String? _path;
 
   @override
   Future<bool> hasPermission() => _recorder.hasPermission();
 
   @override
-  Future<void> start(String path) {
-    return _recorder.start(
+  Future<void> start() async {
+    // A plain dart:io temp path -- deliberately not path_provider, so
+    // nothing here depends on a platform channel beyond the recorder
+    // plugin itself.
+    _path = '${Directory.systemTemp.path}${Platform.pathSeparator}'
+        'bchat_voice_${DateTime.now().millisecondsSinceEpoch}.m4a';
+    await _recorder.start(
       const RecordConfig(encoder: AudioEncoder.aacLc),
-      path: path,
+      path: _path!,
     );
   }
 
   @override
-  Future<String?> stop() => _recorder.stop();
+  Future<Uint8List?> stop() async {
+    final path = await _recorder.stop();
+    _path = null;
+    if (path == null) return null;
+    final file = File(path);
+    if (!await file.exists()) return null;
+    return file.readAsBytes();
+  }
 
   @override
   Future<void> cancel() => _recorder.cancel();
