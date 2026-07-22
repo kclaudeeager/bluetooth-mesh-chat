@@ -56,6 +56,66 @@ class FileRepository {
         );
   }
 
+  /// Inserts or updates the `files` row for the sender's OWN copy of an
+  /// outgoing file/voice-note, once its bytes have been written to disk by
+  /// `FileStorage.saveBytes` (see `ChatService.sendFileDm`).
+  ///
+  /// This is the outgoing-side counterpart of `setLocalPath` (used for
+  /// incoming files): it lets a sender replay/preview the media they just
+  /// sent, since -- until now -- an outgoing file's row only ever got a
+  /// `localPath` if the peer somehow also happened to send it back.
+  ///
+  /// ## Why this must be order-independent w.r.t. the `events`->[upsert]
+  /// listener
+  ///
+  /// `ChatService.sendFileDm` calls this right after kicking off the
+  /// transfer, but the composition root's `fileTransfer.events` listener
+  /// (`lib/app/providers.dart`) is ALSO concurrently calling [upsert] for
+  /// the very same file id as the transfer's state/byte-count changes
+  /// (offering -> transferring -> complete) -- there is no guaranteed
+  /// ordering between the two. Both sides must converge on the same
+  /// result regardless of which runs first:
+  /// - If this runs first (row doesn't exist yet): the `INSERT` branch
+  ///   below creates the row with `localPath` already set; the following
+  ///   [upsert] calls preserve it (see that method's doc).
+  /// - If [upsert] already created the row (this runs second): the
+  ///   `onConflict` branch fires and touches ONLY the `localPath` column
+  ///   (via drift's `DoUpdate`, which — unlike `insertOnConflictUpdate` —
+  ///   writes just the columns named in its callback), leaving
+  ///   `state`/`bytesTransferred` exactly as the transfer listener last
+  ///   left them. A naive "upsert the whole row" here would instead reset
+  ///   `state` back to `'transferring'` even after the transfer listener
+  ///   had already advanced it to `'complete'`.
+  ///
+  /// The initial insert's `direction`/`sha256`/`state` are placeholders
+  /// (`'outgoing'`/`''`/`'transferring'`) that the `events` listener's own
+  /// [upsert] calls will overwrite as the real transfer progresses --
+  /// mirroring how [upsert] itself seeds a brand-new row.
+  Future<void> saveOutgoingCopy({
+    required String id,
+    required String name,
+    required String mime,
+    required int size,
+    required String localPath,
+  }) {
+    return _db.into(_db.files).insert(
+          FilesCompanion.insert(
+            id: id,
+            name: name,
+            mime: mime,
+            size: size,
+            sha256: '',
+            localPath: Value(localPath),
+            direction: 'outgoing',
+            state: 'transferring',
+          ),
+          onConflict: DoUpdate(
+            (old) => FilesCompanion(localPath: Value(localPath)),
+            target: [_db.files.id],
+          ),
+        );
+  }
+
   /// Sets `localPath` for [id] (e.g. once a received file's bytes have been
   /// written to disk). No-op if [id] has no row.
   Future<void> setLocalPath(String id, String localPath) {

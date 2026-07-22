@@ -121,6 +121,100 @@ void main() {
     });
   });
 
+  group('saveOutgoingCopy', () {
+    test('creates a new outgoing row with the given localPath when none '
+        'exists yet', () async {
+      final repo = FileRepository(db);
+      await repo.saveOutgoingCopy(
+        id: 'voice1',
+        name: 'voice-123.m4a',
+        mime: 'audio/mp4',
+        size: 42,
+        localPath: '/tmp/received/voice1_voice-123.m4a',
+      );
+
+      final row = await repo.byId('voice1');
+      expect(row, isNotNull);
+      expect(row!.name, 'voice-123.m4a');
+      expect(row.mime, 'audio/mp4');
+      expect(row.size, 42);
+      expect(row.direction, 'outgoing');
+      expect(row.localPath, '/tmp/received/voice1_voice-123.m4a');
+    });
+
+    test('a subsequent upsert(progress) for the same id does NOT wipe the '
+        'localPath saveOutgoingCopy set', () async {
+      final repo = FileRepository(db);
+      final id = fileId(10);
+      final hex = FileRepository.hexOf(id);
+
+      await repo.saveOutgoingCopy(
+        id: hex,
+        name: 'voice-1.m4a',
+        mime: 'audio/mp4',
+        size: 100,
+        localPath: '/tmp/received/$hex.m4a',
+      );
+
+      // The composition root's events->upsert listener catches up with a
+      // progress snapshot for the same transfer, ordered either before or
+      // after saveOutgoingCopy in practice -- must never clobber the path.
+      await repo.upsert(progressOf(
+        id: id,
+        direction: TransferDirection.outgoing,
+        state: TransferState.transferring,
+        name: 'voice-1.m4a',
+        mime: 'audio/mp4',
+        totalBytes: 100,
+        bytesTransferred: 50,
+      ));
+
+      final row = await repo.byId(hex);
+      expect(row, isNotNull);
+      expect(row!.localPath, '/tmp/received/$hex.m4a');
+      expect(row.state, 'transferring');
+      expect(row.bytesTransferred, 50);
+    });
+
+    test('calling saveOutgoingCopy again after the row exists updates ONLY '
+        'the localPath, leaving state/bytesTransferred untouched', () async {
+      final repo = FileRepository(db);
+      final id = fileId(11);
+      final hex = FileRepository.hexOf(id);
+
+      await repo.upsert(progressOf(
+        id: id,
+        direction: TransferDirection.outgoing,
+        state: TransferState.complete,
+        bytesTransferred: 100,
+        totalBytes: 100,
+      ));
+
+      await repo.saveOutgoingCopy(
+        id: hex,
+        name: 'photo.jpg',
+        mime: 'image/jpeg',
+        size: 100,
+        localPath: '/tmp/received/${hex}_first.jpg',
+      );
+      // A second call (e.g. a retried send) with a different path.
+      await repo.saveOutgoingCopy(
+        id: hex,
+        name: 'photo.jpg',
+        mime: 'image/jpeg',
+        size: 100,
+        localPath: '/tmp/received/${hex}_second.jpg',
+      );
+
+      final row = await repo.byId(hex);
+      expect(row, isNotNull);
+      expect(row!.localPath, '/tmp/received/${hex}_second.jpg');
+      // State/bytes from the earlier upsert are untouched by saveOutgoingCopy.
+      expect(row.state, 'complete');
+      expect(row.bytesTransferred, 100);
+    });
+  });
+
   group('watchAll', () {
     test('emits every row', () async {
       final repo = FileRepository(db);
