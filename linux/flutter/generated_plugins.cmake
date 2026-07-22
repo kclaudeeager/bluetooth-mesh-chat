@@ -5,6 +5,7 @@
 list(APPEND FLUTTER_PLUGIN_LIST
   bluetooth_low_energy_linux
   flutter_secure_storage_linux
+  record_linux
   url_launcher_linux
 )
 
