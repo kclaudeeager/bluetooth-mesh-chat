@@ -8,12 +8,21 @@ import '../../core/protocol/fragmenter.dart' show LinkFramer;
 import '../../core/protocol/packet.dart' show PacketType;
 import '../../core/transport/transport.dart';
 import 'ble_constants.dart';
+import 'ble_log.dart';
 import 'ble_peer.dart';
 
 /// Log name every diagnostic call in this file uses (`developer.log(...,
-/// name: _logName)`), so the user can filter Xcode's console (Window ->
-/// Devices and Simulators -> Open Console) or Console.app for "BLE" and
-/// capture exactly (and only) this transport's activity.
+/// name: _logName)`, via the [BleTransport._log] helper), so the user can
+/// filter Xcode's console (Window -> Devices and Simulators -> Open
+/// Console) or Console.app for "BLE" and capture exactly (and only) this
+/// transport's activity.
+///
+/// In practice `developer.log` output does not surface at all when the app
+/// is launched from Xcode (it only shows up for `flutter run`/`flutter
+/// attach`), so [BleTransport._log] ALSO appends every line to
+/// [BleLogSink.instance], which backs the on-screen "Bluetooth diagnostics"
+/// screen (`lib/ui/diagnostics/ble_diagnostics_screen.dart`) -- the
+/// reliable way to read this transport's trace directly on-device.
 const String _logName = 'BLE';
 
 /// A [Transport] implemented over the `bluetooth_low_energy` plugin,
@@ -133,21 +142,38 @@ const String _logName = 'BLE';
 /// than waiting out the full timeout.
 ///
 /// ## Diagnostics
-/// Every meaningful step and state transition is logged via
-/// `developer.log(..., name: 'BLE')` (see [_logName]) — filter Xcode's
-/// device console (or Console.app) for "BLE" to get a readable trace of
-/// what the radio is doing on a real device. [state]/[stateChanged] expose
+/// Every meaningful step and state transition is logged via [_log], which
+/// both calls `developer.log(..., name: 'BLE')` (see [_logName] — filter
+/// Xcode's device console, or Console.app, for "BLE" to get a readable
+/// trace of what the radio is doing on a real device) AND appends the same
+/// line to [BleLogSink.instance] so it is visible on the in-app Bluetooth
+/// diagnostics screen even when `developer.log` output itself is not
+/// observable (e.g. launching from Xcode). [state]/[stateChanged] expose
 /// the central manager's live [BluetoothLowEnergyState] for the UI to show
 /// a status banner without duplicating this logging.
 class BleTransport implements Transport {
   BleTransport({CentralManager? centralManager, PeripheralManager? peripheralManager})
     : _central = centralManager ?? CentralManager(),
       _peripheral = peripheralManager ?? PeripheralManager() {
-    developer.log(
+    _log(
       '[init] CentralManager created (state=${_central.state}); '
       'PeripheralManager created (state=${_peripheral.state})',
-      name: _logName,
     );
+  }
+
+  /// Logs [message] via `developer.log(..., name: _logName)` AND appends
+  /// the identical line to [BleLogSink.instance] (see that class's doc, and
+  /// this class's "Diagnostics" section) -- the single place every other
+  /// method in this class logs through, so the two sinks can never fall out
+  /// of sync with each other.
+  void _log(String message, {Object? error, StackTrace? stackTrace}) {
+    developer.log(
+      message,
+      name: _logName,
+      error: error,
+      stackTrace: stackTrace,
+    );
+    BleLogSink.instance.add(message);
   }
 
   /// Fallback ATT payload size (bytes) used by [mtuFor] until a real value
@@ -251,9 +277,8 @@ class BleTransport implements Transport {
 
       throw StateError('BleTransport: $peer is not connected');
     } catch (e, st) {
-      developer.log(
+      _log(
         '[send] failed to send ${frame.length} bytes to $peer: $e',
-        name: _logName,
         error: e,
         stackTrace: st,
       );
@@ -266,21 +291,20 @@ class BleTransport implements Transport {
 
   @override
   Future<void> start() async {
-    developer.log('[start] entered', name: _logName);
+    _log('[start] entered');
     // Logged once up front so a device log trace can confirm both roles
     // (this device's advertise/GATT-server side, and whatever it scans
     // for on the central side) agree on the same UUIDs — a mismatch here
     // (e.g. a stale build on one device) would explain "both radios
     // authorized, neither finds the other" just as well as a poweredOn
     // gating bug would.
-    developer.log(
+    _log(
       '[start] service uuid=${BleConstants.serviceUuidString} '
       'tx(write)=${BleConstants.txCharacteristicUuidString} '
       'rx(notify)=${BleConstants.rxCharacteristicUuidString}',
-      name: _logName,
     );
     if (_started) {
-      developer.log('[start] already started; no-op', name: _logName);
+      _log('[start] already started; no-op');
       return;
     }
     _started = true;
@@ -310,9 +334,8 @@ class BleTransport implements Transport {
         _waitForPoweredOn(_peripheral, 'peripheral'),
       ]);
     } catch (e, st) {
-      developer.log(
+      _log(
         '[start] aborting: a manager did not reach poweredOn: $e',
-        name: _logName,
         error: e,
         stackTrace: st,
       );
@@ -324,35 +347,30 @@ class BleTransport implements Transport {
       rethrow;
     }
 
-    developer.log(
+    _log(
       '[start] both managers poweredOn; registering GATT service',
-      name: _logName,
     );
 
     try {
       await _registerGattService();
-      developer.log(
+      _log(
         '[start] GATT service added (uuid=${BleConstants.serviceUuidString})',
-        name: _logName,
       );
       await _peripheral.startAdvertising(
         Advertisement(serviceUUIDs: [BleConstants.serviceUuid]),
       );
-      developer.log(
+      _log(
         '[start] advertising started, advertising service uuid='
         '${BleConstants.serviceUuidString}',
-        name: _logName,
       );
       await _central.startDiscovery(serviceUUIDs: [BleConstants.serviceUuid]);
-      developer.log(
+      _log(
         '[start] scan (discovery) started, filtering for service uuid='
         '${BleConstants.serviceUuidString}',
-        name: _logName,
       );
     } catch (e, st) {
-      developer.log(
+      _log(
         '[start] error bringing up GATT service/advertising/discovery: $e',
-        name: _logName,
         error: e,
         stackTrace: st,
       );
@@ -387,18 +405,18 @@ class BleTransport implements Transport {
     String tag,
   ) async {
     final initial = manager.state;
-    developer.log('[$tag] initial state=$initial', name: _logName);
+    _log('[$tag] initial state=$initial');
     if (initial == BluetoothLowEnergyState.poweredOn) {
-      developer.log('[$tag] already poweredOn', name: _logName);
+      _log('[$tag] already poweredOn');
       return;
     }
     _throwIfTerminal(tag, initial);
 
-    developer.log('[$tag] waiting for poweredOn...', name: _logName);
+    _log('[$tag] waiting for poweredOn...');
     final completer = Completer<void>();
     late final StreamSubscription<BluetoothLowEnergyStateChangedEventArgs> sub;
     sub = manager.stateChanged.listen((args) {
-      developer.log('[$tag] stateChanged -> ${args.state}', name: _logName);
+      _log('[$tag] stateChanged -> ${args.state}');
       if (args.state == BluetoothLowEnergyState.poweredOn) {
         if (!completer.isCompleted) completer.complete();
         return;
@@ -424,21 +442,18 @@ class BleTransport implements Transport {
   void _throwIfTerminal(String tag, BluetoothLowEnergyState state) {
     switch (state) {
       case BluetoothLowEnergyState.unauthorized:
-        developer.log(
+        _log(
           '[$tag] unauthorized — Bluetooth permission denied',
-          name: _logName,
         );
         throw StateError('$tag: Bluetooth unauthorized (permission denied)');
       case BluetoothLowEnergyState.poweredOff:
-        developer.log(
+        _log(
           '[$tag] poweredOff — Bluetooth is turned off',
-          name: _logName,
         );
         throw StateError('$tag: Bluetooth is powered off');
       case BluetoothLowEnergyState.unsupported:
-        developer.log(
+        _log(
           '[$tag] unsupported — no BLE hardware on this device',
-          name: _logName,
         );
         throw StateError('$tag: Bluetooth unsupported on this device');
       case BluetoothLowEnergyState.unknown:
@@ -449,7 +464,7 @@ class BleTransport implements Transport {
 
   @override
   Future<void> stop() async {
-    developer.log('[stop] entered', name: _logName);
+    _log('[stop] entered');
     _started = false;
 
     for (final subscription in _subscriptions) {
@@ -473,7 +488,7 @@ class BleTransport implements Transport {
 
     await _peerEventsController.close();
     await _inboundController.close();
-    developer.log('[stop] complete', name: _logName);
+    _log('[stop] complete');
   }
 
   /// Runs [action], swallowing errors. Used during [stop] so that a plugin
@@ -524,10 +539,9 @@ class BleTransport implements Transport {
     if (args.characteristic.uuid == BleConstants.txCharacteristicUuid) {
       final peerId = BlePeer.idOf(args.central);
       final value = args.request.value;
-      developer.log(
+      _log(
         '[rx] inbound frame received from $peerId (${value.length} bytes, '
         'peripheral role)',
-        name: _logName,
       );
       _logIfAnnounce(peerId, value, 'observed from');
       _inboundController.add(InboundFrame(peerId, value));
@@ -544,18 +558,16 @@ class BleTransport implements Transport {
     if (args.characteristic.uuid != BleConstants.rxCharacteristicUuid) return;
     final peerId = BlePeer.idOf(args.central);
     if (args.state) {
-      developer.log(
+      _log(
         '[peripheral] central $peerId subscribed to our RX characteristic',
-        name: _logName,
       );
       _peripheralPeers[peerId] = args.central;
       unawaited(_refreshPeripheralMtu(args.central, peerId));
       _peerEventsController.add(PeerEvent(peerId, connected: true));
     } else if (_peripheralPeers.remove(peerId) != null) {
-      developer.log(
+      _log(
         '[peripheral] central $peerId unsubscribed from our RX '
         'characteristic',
-        name: _logName,
       );
       _peerEventsController.add(PeerEvent(peerId, connected: false));
     }
@@ -570,9 +582,8 @@ class BleTransport implements Transport {
     // added, so there's nothing to report.
     final peerId = BlePeer.idOf(args.central);
     if (_peripheralPeers.remove(peerId) != null) {
-      developer.log(
+      _log(
         '[peripheral] central $peerId disconnected',
-        name: _logName,
       );
       _peerEventsController.add(PeerEvent(peerId, connected: false));
     }
@@ -597,12 +608,37 @@ class BleTransport implements Transport {
     // devices, "authorized but never finds the other side" is a discovery
     // problem, and this line is the one piece of evidence that tells us
     // whether the OTHER device's advertisement (service UUID, in
-    // particular) is even reaching this one over the air.
-    developer.log(
+    // particular) is even reaching this one over the air. Logged for EVERY
+    // discovered peripheral, before any filtering below -- even though
+    // [_central.startDiscovery] was itself called with an OS-level
+    // `serviceUUIDs` filter (see [start]), so in the normal case only
+    // matching peripherals should ever reach this callback at all. Logging
+    // it explicitly here removes that assumption: if a peer's advertised
+    // `serviceUUIDs` ever shows up NOT containing our service (e.g. a
+    // platform quirk that ignores the filter, or a stale build advertising
+    // a different UUID), this line -- and the match/skip line right after
+    // it -- is what will reveal it.
+    final serviceUuids = args.advertisement.serviceUUIDs;
+    final matchesOurService = serviceUuids.contains(BleConstants.serviceUuid);
+    _log(
       '[central] peripheral discovered: $peerId rssi=${args.rssi} '
       'name=${args.advertisement.name} '
-      'serviceUUIDs=${args.advertisement.serviceUUIDs}',
-      name: _logName,
+      'serviceUUIDs=$serviceUuids',
+    );
+    // NOTE: purely observational -- does NOT gate the connect attempt
+    // below. [_central.startDiscovery] was already called with an OS-level
+    // `serviceUUIDs` filter (see [start]), so this app-level check should
+    // always agree with "matched" for anything reaching this callback; it
+    // is logged (not enforced) so a device trace can prove that agreement
+    // holds rather than assuming it.
+    _log(
+      matchesOurService
+          ? '[central] $peerId serviceUUIDs MATCHED our filter '
+                '(${BleConstants.serviceUuidString}); considering for connect'
+          : '[central] $peerId serviceUUIDs did NOT match our filter '
+                '(${BleConstants.serviceUuidString}) despite the OS-level '
+                'scan filter -- unexpected; investigate the platform '
+                'advertisement/filter behavior',
     );
     if (_centralPeers.containsKey(peerId) ||
         _centralConnecting.contains(peerId)) {
@@ -612,10 +648,9 @@ class BleTransport implements Transport {
       // Already linked to this peer with us as the peripheral; skip the
       // reverse-direction connection attempt (see class doc, "dual-role
       // race").
-      developer.log(
+      _log(
         '[central] $peerId already linked in peripheral role; skipping '
         'reverse connect',
-        name: _logName,
       );
       return;
     }
@@ -625,14 +660,13 @@ class BleTransport implements Transport {
 
   Future<void> _connect(Peripheral peripheral, PeerId peerId) async {
     try {
-      developer.log('[central] GATT connect attempt: $peerId', name: _logName);
+      _log('[central] GATT connect attempt: $peerId');
       await _central.connect(peripheral);
       // Completion (or failure) of the actual link is reported
       // asynchronously via connectionStateChanged, handled below.
     } catch (e, st) {
-      developer.log(
+      _log(
         '[central] GATT connect attempt failed for $peerId: $e',
-        name: _logName,
         error: e,
         stackTrace: st,
       );
@@ -645,18 +679,16 @@ class BleTransport implements Transport {
   ) {
     final peerId = BlePeer.idOf(args.peripheral);
     if (args.state == ConnectionState.connected) {
-      developer.log(
+      _log(
         '[central] connectionStateChanged -> connected: $peerId',
-        name: _logName,
       );
       if (_centralPeers.containsKey(peerId)) return; // already fully linked
       unawaited(_setUpCentralLink(args.peripheral, peerId));
       return;
     }
     // Disconnected.
-    developer.log(
+    _log(
       '[central] connectionStateChanged -> disconnected: $peerId',
-      name: _logName,
     );
     _centralConnecting.remove(peerId);
     _centralTxCharacteristics.remove(peerId);
@@ -673,15 +705,13 @@ class BleTransport implements Transport {
   /// rather than left half set-up.
   Future<void> _setUpCentralLink(Peripheral peripheral, PeerId peerId) async {
     try {
-      developer.log(
+      _log(
         '[central] discovering GATT services on $peerId',
-        name: _logName,
       );
       final services = await _central.discoverGATT(peripheral);
-      developer.log(
+      _log(
         '[central] $peerId advertised ${services.length} service(s): '
         '${services.map((s) => s.uuid).toList()}',
-        name: _logName,
       );
       final service = services.firstWhere(
         (s) => s.uuid == BleConstants.serviceUuid,
@@ -695,28 +725,25 @@ class BleTransport implements Transport {
         (c) => c.uuid == BleConstants.rxCharacteristicUuid,
         orElse: () => throw StateError('peer service missing RX characteristic'),
       );
-      developer.log(
+      _log(
         '[central] $peerId mesh chat service+TX+RX characteristics found; '
         'subscribing to RX',
-        name: _logName,
       );
       await _central.setCharacteristicNotifyState(
         peripheral,
         rxCharacteristic,
         state: true,
       );
-      developer.log(
+      _log(
         '[central] subscribed to $peerId RX characteristic',
-        name: _logName,
       );
 
       if (!_centralConnecting.contains(peerId)) {
         // A disconnect arrived (and cleared _centralConnecting) while this
         // GATT setup was still in flight; abandon rather than reporting a
         // peer that already went away.
-        developer.log(
+        _log(
           '[central] $peerId disconnected mid-setup; abandoning link',
-          name: _logName,
         );
         return;
       }
@@ -724,12 +751,11 @@ class BleTransport implements Transport {
       _centralPeers[peerId] = peripheral;
       _centralConnecting.remove(peerId);
       unawaited(_refreshCentralMtu(peripheral, peerId));
-      developer.log('[central] connected (link ready): $peerId', name: _logName);
+      _log('[central] connected (link ready): $peerId');
       _peerEventsController.add(PeerEvent(peerId, connected: true));
     } catch (e, st) {
-      developer.log(
+      _log(
         '[central] GATT setup failed for $peerId: $e',
-        name: _logName,
         error: e,
         stackTrace: st,
       );
@@ -754,10 +780,9 @@ class BleTransport implements Transport {
     if (args.characteristic.uuid != BleConstants.rxCharacteristicUuid) return;
     final peerId = BlePeer.idOf(args.peripheral);
     if (!_centralPeers.containsKey(peerId)) return;
-    developer.log(
+    _log(
       '[central] inbound frame received from $peerId '
       '(${args.value.length} bytes, central role)',
-      name: _logName,
     );
     _logIfAnnounce(peerId, args.value, 'observed from');
     _inboundController.add(InboundFrame(peerId, args.value));
@@ -780,6 +805,6 @@ class BleTransport implements Transport {
     if (frame.length < 3) return;
     if (frame[0] != LinkFramer.kindPacket) return;
     if (frame[2] != PacketType.announce.wire) return;
-    developer.log('[protocol] ANNOUNCE $verb $peerId', name: _logName);
+    _log('[protocol] ANNOUNCE $verb $peerId');
   }
 }

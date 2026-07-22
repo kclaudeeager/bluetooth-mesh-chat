@@ -50,6 +50,7 @@ import '../data/message_repository.dart';
 import '../services/chat_service.dart';
 import '../services/identity_store.dart';
 import '../services/permissions.dart';
+import '../transport/ble/ble_log.dart';
 import '../transport/ble/ble_transport.dart';
 import 'null_transport.dart';
 
@@ -193,6 +194,28 @@ final bleRadioStateProvider = StreamProvider<BluetoothLowEnergyState?>((
   }
   yield transport.state;
   yield* transport.stateChanged;
+}, retry: _noRetry);
+
+/// The [BleLogSink] backing the on-screen "Bluetooth diagnostics" screen
+/// (`lib/ui/diagnostics/ble_diagnostics_screen.dart`).
+///
+/// Defaults to the process-wide [BleLogSink.instance] -- the same sink
+/// [BleTransport]'s `_log` helper writes every diagnostic line to -- so the
+/// real app's diagnostics screen shows the real transport's trace. Widget
+/// tests override this with a fresh, pre-seeded `BleLogSink()` instance so
+/// they never depend on (or leak state into/out of) the process-wide
+/// singleton.
+final bleLogSinkProvider = Provider<BleLogSink>((ref) => BleLogSink.instance);
+
+/// Reactive view of [bleLogSinkProvider]'s current log lines: yields the
+/// sink's current snapshot immediately, then re-yields the full snapshot
+/// every time a line is appended or the buffer is cleared (see
+/// [BleLogSink.changes]). The diagnostics screen watches this to render a
+/// live-updating list without polling.
+final bleLogProvider = StreamProvider<List<String>>((ref) async* {
+  final sink = ref.watch(bleLogSinkProvider);
+  yield sink.lines;
+  yield* sink.changes;
 }, retry: _noRetry);
 
 /// Holds every object [chatSystemProvider] constructs, once fully wired and

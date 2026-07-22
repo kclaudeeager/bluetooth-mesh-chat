@@ -11,6 +11,7 @@ import '../../core/mesh/contact_store.dart' show Contact, ContactStore;
 import '../../data/app_database.dart' hide Contact;
 import '../chat/chat_screen.dart';
 import '../contacts/contact_detail_screen.dart';
+import '../diagnostics/ble_diagnostics_screen.dart';
 import '../widgets/delivery_tick.dart';
 
 /// The app's home screen, shown once identity is loaded and onboarding is
@@ -33,6 +34,20 @@ class HomeScreen extends StatelessWidget {
         key: const Key('home-screen'),
         appBar: AppBar(
           title: Text(displayName),
+          actions: [
+            IconButton(
+              key: const Key('home-ble-diagnostics-button'),
+              icon: const Icon(Icons.bluetooth_searching),
+              tooltip: 'Bluetooth diagnostics',
+              onPressed: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => const BleDiagnosticsScreen(),
+                  ),
+                );
+              },
+            ),
+          ],
           bottom: const TabBar(
             tabs: [
               Tab(key: Key('home-tab-chats'), text: 'Chats'),
