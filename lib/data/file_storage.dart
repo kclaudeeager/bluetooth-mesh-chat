@@ -1,9 +1,11 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import '../core/file/file_transfer_service.dart';
 import 'file_repository.dart';
 
-/// Writes received-file bytes to disk under an injected base directory.
+/// Writes file bytes -- received OR outgoing (this device's own sent copy,
+/// see [saveBytes]) -- to disk under an injected base directory.
 ///
 /// Deliberately takes a plain [Directory] rather than calling
 /// `path_provider` itself: the real app resolves that directory once, in
@@ -25,16 +27,38 @@ class FileStorage {
   /// is identical. [name] is sanitized first (see [_sanitize]) so a
   /// malicious/buggy peer can't use `name` to escape `received/` via a path
   /// separator or `..` traversal.
-  Future<String> save(ReceivedFile file) async {
+  Future<String> save(ReceivedFile file) {
+    return saveBytes(
+      id: FileRepository.hexOf(file.fileId),
+      name: file.name,
+      bytes: file.bytes,
+    );
+  }
+
+  /// Writes [bytes] to `baseDir/received/<id>_sanitized-name` (creating the
+  /// `received/` directory if needed) and returns the absolute path.
+  ///
+  /// General-purpose version of [save] -- [id] is any caller-supplied
+  /// hex/opaque id (e.g. already `FileRepository.hexOf`-encoded) rather than
+  /// requiring a [ReceivedFile]. Used both by [save] itself (incoming files)
+  /// and by `ChatService.sendFileDm` (the sender's own outgoing copy, so it
+  /// can be replayed/previewed locally too -- see `FileRepository
+  /// .saveOutgoingCopy`). Incoming and outgoing files share the same
+  /// `received/` directory: [id] (the transfer's fileId) is unique per
+  /// transfer regardless of direction, so there is no collision risk.
+  Future<String> saveBytes({
+    required String id,
+    required String name,
+    required Uint8List bytes,
+  }) async {
     final receivedDir = Directory('${baseDir.path}${Platform.pathSeparator}received');
     await receivedDir.create(recursive: true);
 
-    final id = FileRepository.hexOf(file.fileId);
-    final safeName = _sanitize(file.name);
+    final safeName = _sanitize(name);
     final out = File(
       '${receivedDir.path}${Platform.pathSeparator}${id}_$safeName',
     );
-    await out.writeAsBytes(file.bytes, flush: true);
+    await out.writeAsBytes(bytes, flush: true);
     return out.path;
   }
 

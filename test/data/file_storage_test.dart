@@ -101,4 +101,58 @@ void main() {
       expect(await File(pathB).readAsBytes(), equals([2]));
     });
   });
+
+  group('FileStorage.saveBytes', () {
+    test('writes bytes verbatim under <baseDir>/received/<id>_name and '
+        'reads back identical', () async {
+      final storage = FileStorage(tempDir);
+      final bytes = Uint8List.fromList(List.generate(300, (i) => i % 256));
+
+      final path = await storage.saveBytes(
+        id: 'deadbeef',
+        name: 'voice-123.m4a',
+        bytes: bytes,
+      );
+
+      expect(
+        path,
+        contains('${Platform.pathSeparator}received${Platform.pathSeparator}'),
+      );
+      expect(path, contains('deadbeef_voice-123.m4a'));
+      expect(await File(path).readAsBytes(), equals(bytes));
+    });
+
+    test('sanitizes a name containing path separators / traversal', () async {
+      final storage = FileStorage(tempDir);
+      final path = await storage.saveBytes(
+        id: 'abc123',
+        name: '../../etc/passwd',
+        bytes: Uint8List.fromList([9, 9, 9]),
+      );
+
+      expect(path.startsWith(tempDir.path), isTrue);
+      final resolved = File(path).absolute.path;
+      expect(resolved.startsWith(tempDir.absolute.path), isTrue);
+      expect(await File(path).readAsBytes(), equals([9, 9, 9]));
+    });
+
+    test('save(ReceivedFile) delegates to saveBytes with the hex fileId',
+        () async {
+      final storage = FileStorage(tempDir);
+      final saveBytesPath = await storage.saveBytes(
+        id: '000102030405060708090a0b0c0d0e0f',
+        name: 'photo.jpg',
+        bytes: Uint8List.fromList([7]),
+      );
+      final savePath = await storage.save(receivedFile(name: 'photo.jpg'));
+
+      // Same id/name convention -> same directory + filename shape.
+      expect(
+        savePath.substring(savePath.lastIndexOf(Platform.pathSeparator)),
+        saveBytesPath.substring(
+          saveBytesPath.lastIndexOf(Platform.pathSeparator),
+        ),
+      );
+    });
+  });
 }
