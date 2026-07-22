@@ -289,4 +289,96 @@ void main() {
 
     expect(find.byKey(const Key('chat-empty-state')), findsOneWidget);
   });
+
+  testWidgets('the attach button is shown in a DM (peerId != null)', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ...testOverrides(),
+          conversationMessagesProvider(
+            conversationId,
+          ).overrideWith((ref) => Stream.value(const <Message>[])),
+          myDeviceIdProvider.overrideWith((ref) async => myId),
+        ],
+        child: MaterialApp(
+          home: ChatScreen(
+            conversationId: conversationId,
+            title: 'Bob',
+            peerId: peerId,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('chat-attach-button')), findsOneWidget);
+  });
+
+  testWidgets(
+      'the attach button is hidden in the Nearby channel (peerId == null) '
+      '-- file send is DM-only', (tester) async {
+    const nearbyId = MessageRepository.nearbyConversationId;
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ...testOverrides(),
+          conversationMessagesProvider(
+            nearbyId,
+          ).overrideWith((ref) => Stream.value(const <Message>[])),
+          myDeviceIdProvider.overrideWith((ref) async => myId),
+        ],
+        child: const MaterialApp(
+          home: ChatScreen(conversationId: nearbyId, title: 'Nearby'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('chat-attach-button')), findsNothing);
+  });
+
+  testWidgets(
+      "a kind:'file' message renders a FileCard (keyed by message id) "
+      'instead of a text MessageBubble', (tester) async {
+    final fileMessage = Message(
+      id: 'm-file',
+      conversationId: conversationId,
+      senderId: 'a1a1a1a1a1a1a1a1',
+      kind: 'file',
+      body: 'photo.jpg',
+      fileId: 'deadbeef',
+      status: 'sent',
+      createdAt: 2000,
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ...testOverrides(),
+          conversationMessagesProvider(
+            conversationId,
+          ).overrideWith((ref) => Stream.value([fileMessage])),
+          myDeviceIdProvider.overrideWith((ref) async => myId),
+          fileTransferProgressProvider(
+            'deadbeef',
+          ).overrideWith((ref) => Stream.value(null)),
+        ],
+        child: MaterialApp(
+          home: ChatScreen(
+            conversationId: conversationId,
+            title: 'Bob',
+            peerId: peerId,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byKey(const Key('file-card-m-file')), findsOneWidget);
+    expect(find.byKey(const Key('message-bubble-m-file')), findsNothing);
+  });
 }
