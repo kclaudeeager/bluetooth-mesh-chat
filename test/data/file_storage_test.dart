@@ -1,0 +1,104 @@
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:bluetooth_chat/core/file/file_transfer_service.dart';
+import 'package:bluetooth_chat/core/identity/device_id.dart';
+import 'package:bluetooth_chat/data/file_storage.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  late Directory tempDir;
+
+  setUp(() {
+    tempDir = Directory.systemTemp.createTempSync('file_storage_test');
+  });
+
+  tearDown(() {
+    if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+  });
+
+  final from = DeviceId.fromHex('0102030405060708');
+
+  ReceivedFile receivedFile({
+    String name = 'photo.jpg',
+    Uint8List? bytes,
+  }) {
+    return ReceivedFile(
+      fileId: Uint8List.fromList(List.generate(16, (i) => i)),
+      from: from,
+      name: name,
+      mime: 'image/jpeg',
+      bytes: bytes ?? Uint8List.fromList([1, 2, 3, 4, 5]),
+    );
+  }
+
+  group('FileStorage.save', () {
+    test('writes bytes verbatim and the returned path reads back identical',
+        () async {
+      final storage = FileStorage(tempDir);
+      final bytes = Uint8List.fromList(List.generate(500, (i) => i % 256));
+      final path = await storage.save(receivedFile(bytes: bytes));
+
+      final readBack = await File(path).readAsBytes();
+      expect(readBack, equals(bytes));
+    });
+
+    test('places the file under <baseDir>/received/', () async {
+      final storage = FileStorage(tempDir);
+      final path = await storage.save(receivedFile());
+
+      expect(path, contains('${Platform.pathSeparator}received${Platform.pathSeparator}'));
+      expect(path.startsWith(tempDir.path), isTrue);
+    });
+
+    test('includes the fileId hex prefix and sanitized name in the path',
+        () async {
+      final storage = FileStorage(tempDir);
+      final path = await storage.save(receivedFile(name: 'photo.jpg'));
+
+      expect(path, contains('000102030405060708090a0b0c0d0e0f'));
+      expect(path, contains('photo.jpg'));
+    });
+
+    test('sanitizes a name containing path separators / traversal', () async {
+      final storage = FileStorage(tempDir);
+      final path = await storage.save(
+        receivedFile(name: '../../etc/passwd'),
+      );
+
+      // Must stay confined under baseDir; no directory traversal.
+      expect(path.startsWith(tempDir.path), isTrue);
+      final resolved = File(path).absolute.path;
+      expect(resolved.startsWith(tempDir.absolute.path), isTrue);
+
+      final readBack = await File(path).readAsBytes();
+      expect(readBack, equals([1, 2, 3, 4, 5]));
+    });
+
+    test('two different transfers do not collide (fileId disambiguates)',
+        () async {
+      final storage = FileStorage(tempDir);
+      final idA = Uint8List.fromList(List.generate(16, (i) => i));
+      final idB = Uint8List.fromList(List.generate(16, (i) => i + 1));
+
+      final pathA = await storage.save(ReceivedFile(
+        fileId: idA,
+        from: from,
+        name: 'same.txt',
+        mime: 'text/plain',
+        bytes: Uint8List.fromList([1]),
+      ));
+      final pathB = await storage.save(ReceivedFile(
+        fileId: idB,
+        from: from,
+        name: 'same.txt',
+        mime: 'text/plain',
+        bytes: Uint8List.fromList([2]),
+      ));
+
+      expect(pathA, isNot(pathB));
+      expect(await File(pathA).readAsBytes(), equals([1]));
+      expect(await File(pathB).readAsBytes(), equals([2]));
+    });
+  });
+}
