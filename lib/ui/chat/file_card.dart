@@ -204,17 +204,34 @@ class FileCard extends ConsumerWidget {
         ),
         const SizedBox(width: 8),
         if (row.localPath != null)
-          IconButton(
-            key: Key('file-card-open-${message.id}'),
-            icon: Icon(Icons.ios_share, color: colorScheme.primary),
-            tooltip: 'Open / Share',
-            onPressed: () {
-              unawaited(
-                SharePlus.instance.share(
-                  ShareParams(files: [XFile(row.localPath!)]),
-                ),
-              );
-            },
+          // Builder so the onPressed closure can read the SHARE BUTTON's own
+          // render box for the popover anchor below.
+          Builder(
+            builder: (buttonContext) => IconButton(
+              key: Key('file-card-open-${message.id}'),
+              icon: Icon(Icons.ios_share, color: colorScheme.primary),
+              tooltip: 'Open / Share',
+              onPressed: () {
+                // On iPad the share sheet is presented as a POPOVER that must
+                // be anchored to a source rectangle — without one it silently
+                // fails to appear (exactly the "share button does nothing on
+                // iPad" symptom). Anchor it to the button's global rect.
+                // Ignored on iPhone (which uses a bottom sheet), so this is
+                // safe on both.
+                final box = buttonContext.findRenderObject() as RenderBox?;
+                final origin = (box != null && box.hasSize)
+                    ? box.localToGlobal(Offset.zero) & box.size
+                    : null;
+                unawaited(
+                  SharePlus.instance.share(
+                    ShareParams(
+                      files: [XFile(row.localPath!)],
+                      sharePositionOrigin: origin,
+                    ),
+                  ),
+                );
+              },
+            ),
           )
         else
           Padding(

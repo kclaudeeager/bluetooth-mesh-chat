@@ -286,8 +286,26 @@ class BleTransport implements Transport {
     }
   }
 
+  /// The minimum MTU `LinkFramer.frame` can frame with (it needs room for
+  /// its fragment header; see `LinkFramer.frame`, which throws below 32).
+  /// Any peer whose reported/negotiated write length is below this — most
+  /// commonly the 20-byte pre-negotiation ATT floor — would otherwise crash
+  /// the router's `announce`/`_sendTo` with an UNHANDLED `ArgumentError`
+  /// (framing runs in the router, upstream of this transport's send
+  /// try/catch, so it isn't caught there). Clamping up trades that guaranteed
+  /// crash for at worst a single recoverable write failure (caught + logged
+  /// in [send]) on the vanishingly rare link that genuinely tops out at 20;
+  /// between two modern iOS/Android devices the negotiated value is ~185–512,
+  /// so the clamp is never actually hit once [_refreshCentralMtu]/
+  /// [_refreshPeripheralMtu] have run (which now happens BEFORE the peer is
+  /// reported connected).
+  static const int _minFramableMtu = 32;
+
   @override
-  int mtuFor(PeerId peer) => _mtuByPeer[peer] ?? _defaultMtu;
+  int mtuFor(PeerId peer) {
+    final mtu = _mtuByPeer[peer] ?? _defaultMtu;
+    return mtu < _minFramableMtu ? _minFramableMtu : mtu;
+  }
 
   @override
   Future<void> start() async {
@@ -609,9 +627,9 @@ class BleTransport implements Transport {
     unawaited(_peripheral.respondWriteRequest(args.request));
   }
 
-  void _onNotifyStateChanged(
+  Future<void> _onNotifyStateChanged(
     GATTCharacteristicNotifyStateChangedEventArgs args,
-  ) {
+  ) async {
     if (args.characteristic.uuid != BleConstants.rxCharacteristicUuid) return;
     final peerId = BlePeer.idOf(args.central);
     if (args.state) {
@@ -619,7 +637,11 @@ class BleTransport implements Transport {
         '[peripheral] central $peerId subscribed to our RX characteristic',
       );
       _peripheralPeers[peerId] = args.central;
-      unawaited(_refreshPeripheralMtu(args.central, peerId));
+      // Cache the negotiated notify length BEFORE reporting connected (see the
+      // matching comment in _setUpCentralLink): the router announces on the
+      // connect event and frames with mtuFor(peer), so the real MTU must be
+      // cached first or the announce frames with the tiny default.
+      await _refreshPeripheralMtu(args.central, peerId);
       _peerEventsController.add(PeerEvent(peerId, connected: true));
     } else if (_peripheralPeers.remove(peerId) != null) {
       _log(
@@ -807,7 +829,12 @@ class BleTransport implements Transport {
       _centralTxCharacteristics[peerId] = txCharacteristic;
       _centralPeers[peerId] = peripheral;
       _centralConnecting.remove(peerId);
-      unawaited(_refreshCentralMtu(peripheral, peerId));
+      // Cache the negotiated write length BEFORE reporting the peer connected
+      // (below): the router announces the instant it sees the connect event
+      // and frames that announce with mtuFor(peer). If the real MTU isn't
+      // cached yet, mtuFor falls back to the tiny default and the announce
+      // would frame with an unusable size. Awaiting here closes that race.
+      await _refreshCentralMtu(peripheral, peerId);
       _log('[central] connected (link ready): $peerId');
       _peerEventsController.add(PeerEvent(peerId, connected: true));
     } catch (e, st) {
