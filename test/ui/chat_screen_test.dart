@@ -1,4 +1,5 @@
 import 'package:bluetooth_chat/app/providers.dart';
+import 'package:bluetooth_chat/core/file/file_transfer_service.dart';
 import 'package:bluetooth_chat/core/identity/device_id.dart';
 import 'package:bluetooth_chat/core/identity/identity.dart';
 import 'package:bluetooth_chat/core/mesh/contact_store.dart';
@@ -28,6 +29,7 @@ class _SpyChatService extends ChatService {
     required super.router,
     required super.contacts,
     required super.messages,
+    required super.fileTransfer,
   });
 
   DeviceId? lastDmTo;
@@ -59,11 +61,17 @@ Future<_SpyChatService> _buildSpy() async {
     contacts: contacts,
   );
   final messages = MessageRepository(AppDatabase(NativeDatabase.memory()));
+  final fileTransfer = FileTransferService(
+    identity: identity,
+    router: router,
+    contacts: contacts,
+  );
   return _SpyChatService(
     identity: identity,
     router: router,
     contacts: contacts,
     messages: messages,
+    fileTransfer: fileTransfer,
   );
 }
 

@@ -10,6 +10,7 @@ import 'package:bluetooth_chat/core/mesh/mesh_router.dart';
 import 'package:bluetooth_chat/data/app_database.dart';
 import 'package:bluetooth_chat/data/file_repository.dart';
 import 'package:bluetooth_chat/data/file_storage.dart';
+import 'package:bluetooth_chat/data/message_repository.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -29,6 +30,7 @@ class WiredFileNode {
   final AppDatabase db;
   final FileRepository fileRepository;
   final FileStorage fileStorage;
+  final MessageRepository messageRepository;
   final FileTransferService fileTransfer;
 
   WiredFileNode._({
@@ -37,6 +39,7 @@ class WiredFileNode {
     required this.db,
     required this.fileRepository,
     required this.fileStorage,
+    required this.messageRepository,
     required this.fileTransfer,
   });
 
@@ -57,17 +60,29 @@ class WiredFileNode {
     final db = AppDatabase(NativeDatabase.memory());
     final fileRepository = FileRepository(db);
     final fileStorage = FileStorage(storageDir);
+    final messageRepository = MessageRepository(db);
 
     final fileTransfer = FileTransferService(
       identity: identity,
       router: router,
       contacts: contacts,
       onFileReceived: (rf) {
+        // Mirrors lib/app/providers.dart's chatSystemProvider onFileReceived
+        // wiring (T5): save bytes, record localPath, then append the
+        // incoming kind:'file' chat message so it shows up in the DM.
         unawaited(() async {
           final path = await fileStorage.save(rf);
-          await fileRepository.setLocalPath(
-            FileRepository.hexOf(rf.fileId),
-            path,
+          final hexId = FileRepository.hexOf(rf.fileId);
+          await fileRepository.setLocalPath(hexId, path);
+          final convo = await messageRepository.ensureDm(rf.from);
+          await messageRepository.appendIncoming(
+            messageId: hexId,
+            conversationId: convo.id,
+            senderId: rf.from.hex,
+            kind: 'file',
+            body: rf.name,
+            fileId: hexId,
+            createdAt: DateTime.now().millisecondsSinceEpoch,
           );
         }());
       },
@@ -81,6 +96,7 @@ class WiredFileNode {
       db: db,
       fileRepository: fileRepository,
       fileStorage: fileStorage,
+      messageRepository: messageRepository,
       fileTransfer: fileTransfer,
     );
   }
@@ -188,5 +204,19 @@ void main() {
     expect(aRow, isNotNull);
     expect(aRow!.state, 'complete');
     expect(aRow.direction, 'outgoing');
+
+    // T5: B's onFileReceived wiring also created an incoming kind:'file'
+    // chat message, in the DM with A (rf.from), carrying the same file id.
+    final aId = await a.id;
+    final bConvo = await b.messageRepository.ensureDm(aId);
+    final bMessages =
+        await (b.db.select(b.db.messages)
+              ..where((t) => t.conversationId.equals(bConvo.id)))
+            .get();
+    expect(bMessages, hasLength(1));
+    expect(bMessages.single.kind, 'file');
+    expect(bMessages.single.fileId, hexId);
+    expect(bMessages.single.senderId, aId.hex);
+    expect(bMessages.single.body, 'report.pdf');
   });
 }

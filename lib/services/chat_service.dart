@@ -7,11 +7,13 @@ import 'package:cryptography/cryptography.dart' show SecretBoxAuthenticationErro
 
 import '../core/crypto/crypto_box.dart';
 import '../core/crypto/random_bytes.dart';
+import '../core/file/file_transfer_service.dart';
 import '../core/identity/device_id.dart';
 import '../core/identity/identity.dart';
 import '../core/mesh/contact_store.dart';
 import '../core/mesh/mesh_router.dart';
 import '../core/protocol/packet.dart';
+import '../data/file_repository.dart';
 import '../data/message_repository.dart';
 
 /// Wires Phase 1's `CryptoBox` E2E encryption into the live message flow
@@ -56,6 +58,7 @@ class ChatService {
   final MeshRouter router;
   final ContactStore contacts;
   final MessageRepository messages;
+  final FileTransferService fileTransfer;
   final CryptoBox crypto;
   final int Function() _clock;
 
@@ -70,6 +73,7 @@ class ChatService {
     required this.router,
     required this.contacts,
     required this.messages,
+    required this.fileTransfer,
     CryptoBox? crypto,
     int Function()? clock,
   })  : crypto = crypto ?? CryptoBox(),
@@ -170,6 +174,48 @@ class ChatService {
       timestamp: ts,
     );
     await messages.markStatus(msg.id, 'sent');
+  }
+
+  /// Sends [bytes] as a file attachment in a DM to [to], via
+  /// [FileTransferService.sendFile] (chunked, encrypted transfer — see that
+  /// class), and records it as a `kind:'file'` outgoing chat message so it
+  /// shows up in the DM timeline.
+  ///
+  /// The message id AND `fileId` are both set to the transfer's hex file id
+  /// (`FileRepository.hexOf(handle.fileId)`) — stable and dedup-friendly,
+  /// mirroring how `sendDm` reuses the wire `messageId` for its outgoing
+  /// row. Live progress for this message is read reactively off
+  /// `fileTransferProgressProvider(fileId)` (backed by `FileRepository`,
+  /// populated by the composition root's `fileTransfer.events` listener) —
+  /// this method itself does not need to await the transfer's completion.
+  ///
+  /// If [to]'s X25519 key isn't known, `FileTransferService.sendFile`
+  /// already marks the transfer `failed` and sends nothing (no plaintext
+  /// fallback — same posture as `sendDm`); the message row is still created
+  /// so the failure is visible in the chat via the file card's failed state.
+  Future<void> sendFileDm({
+    required DeviceId to,
+    required String name,
+    required String mime,
+    required Uint8List bytes,
+  }) async {
+    final selfId = await _self();
+    final convo = await messages.ensureDm(to);
+    final handle = await fileTransfer.sendFile(
+      to: to,
+      name: name,
+      mime: mime,
+      bytes: bytes,
+    );
+    final fileId = FileRepository.hexOf(handle.fileId);
+    await messages.appendOutgoing(
+      conversationId: convo.id,
+      senderId: selfId.hex,
+      kind: 'file',
+      body: name,
+      fileId: fileId,
+      id: fileId,
+    );
   }
 
   Future<void> _onDelivered(Packet p) async {

@@ -404,9 +404,7 @@ class _ResilientTransport implements Transport {
 ///    class's doc — can't abort composition), and the now-hydrated stores,
 ///    and `await router.start()`.
 /// 4. construct [MessageRepository] over the same database.
-/// 5. construct [ChatService] and `await chatService.start()` (subscribes
-///    to `router.delivered`).
-/// 6. construct [FileRepository] over the same database, resolve
+/// 5. construct [FileRepository] over the same database, resolve
 ///    [fileStorageDirectoryProvider] and build a [FileStorage] over it, then
 ///    construct [FileTransferService] and `await fileTransfer.start()`
 ///    (also subscribes to `router.delivered`/`router.peerConnected` — both
@@ -414,8 +412,14 @@ class _ResilientTransport implements Transport {
 ///    subscription without stepping on it). Every [FileTransferService]
 ///    progress/state update is persisted via [FileRepository.upsert];
 ///    `onFileReceived` additionally writes the file's bytes to disk via
-///    [FileStorage.save] and records the resulting path with
-///    [FileRepository.setLocalPath].
+///    [FileStorage.save], records the resulting path with
+///    [FileRepository.setLocalPath], then (T5) appends a `kind:'file'`
+///    incoming chat message via [MessageRepository.appendIncoming] so the
+///    file appears in the sender's DM. [FileTransferService] is constructed
+///    (and started) BEFORE [ChatService] because [ChatService] now takes it
+///    as a constructor dependency (`sendFileDm`).
+/// 6. construct [ChatService] (injecting the [FileTransferService] from step
+///    5) and `await chatService.start()` (subscribes to `router.delivered`).
 ///
 /// On dispose, best-effort stops the chat service, file-transfer service,
 /// and router (fire-and-forget: `Ref.onDispose` callbacks are synchronous,
@@ -448,13 +452,6 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
   await router.start();
 
   final messageRepository = MessageRepository(db);
-  final chatService = ChatService(
-    identity: identity,
-    router: router,
-    contacts: contactStore,
-    messages: messageRepository,
-  );
-  await chatService.start();
 
   final fileRepository = FileRepository(db);
   final fileStorageDir = await ref.watch(fileStorageDirectoryProvider.future);
@@ -467,10 +464,27 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
       // Sync callback (see FileTransferService.onFileReceived) — kick off
       // the async disk write + localPath persistence without blocking it.
       // The `events` stream (subscribed just below) has already persisted
-      // this transfer's row as `complete`; this only adds the path.
+      // this transfer's row as `complete`; this only adds the path, then
+      // (T5) creates the incoming `kind:'file'` chat message so the file
+      // shows up in the DM with its sender. `TransferProgress` carries no
+      // sender id, so the conversation can only be resolved here, at
+      // completion, once `rf.from` is known — incoming LIVE progress (a
+      // card that updates mid-transfer on the receiving side) is therefore
+      // deferred; see `.superpowers/sdd/task-p3-t5-report.md`.
       unawaited(() async {
         final path = await fileStorage.save(rf);
-        await fileRepository.setLocalPath(FileRepository.hexOf(rf.fileId), path);
+        final hexId = FileRepository.hexOf(rf.fileId);
+        await fileRepository.setLocalPath(hexId, path);
+        final convo = await messageRepository.ensureDm(rf.from);
+        await messageRepository.appendIncoming(
+          messageId: hexId,
+          conversationId: convo.id,
+          senderId: rf.from.hex,
+          kind: 'file',
+          body: rf.name,
+          fileId: hexId,
+          createdAt: DateTime.now().millisecondsSinceEpoch,
+        );
       }());
     },
   );
@@ -481,6 +495,15 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
   final fileEventsSub =
       fileTransfer.events.listen((p) => unawaited(fileRepository.upsert(p)));
   await fileTransfer.start();
+
+  final chatService = ChatService(
+    identity: identity,
+    router: router,
+    contacts: contactStore,
+    messages: messageRepository,
+    fileTransfer: fileTransfer,
+  );
+  await chatService.start();
 
   ref.onDispose(() {
     unawaited(fileEventsSub.cancel());
