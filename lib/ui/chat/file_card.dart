@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -180,10 +181,27 @@ class FileCard extends ConsumerWidget {
     Color textColor,
     ColorScheme colorScheme,
   ) {
+    final localPath = row.localPath;
+    final showThumbnail = row.mime.startsWith('image/') && localPath != null;
+
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(_iconFor(row.mime), color: textColor),
+        if (showThumbnail)
+          ClipRRect(
+            key: Key('file-card-thumb-${message.id}'),
+            borderRadius: BorderRadius.circular(8),
+            child: Image.file(
+              File(localPath),
+              width: 160,
+              height: 160,
+              fit: BoxFit.cover,
+              errorBuilder: (context, error, stackTrace) =>
+                  Icon(_iconFor(row.mime), color: textColor),
+            ),
+          )
+        else
+          Icon(_iconFor(row.mime), color: textColor),
         const SizedBox(width: 10),
         Flexible(
           child: Column(

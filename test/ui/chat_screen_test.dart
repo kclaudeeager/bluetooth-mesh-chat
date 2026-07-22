@@ -373,6 +373,55 @@ void main() {
     expect(find.byKey(const Key('chat-attach-button')), findsNothing);
   });
 
+  testWidgets('the camera button is shown in a DM (peerId != null) '
+      '-- P3 Task 6b', (tester) async {
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ...testOverrides(),
+          conversationMessagesProvider(
+            conversationId,
+          ).overrideWith((ref) => Stream.value(const <Message>[])),
+          myDeviceIdProvider.overrideWith((ref) async => myId),
+        ],
+        child: MaterialApp(
+          home: ChatScreen(
+            conversationId: conversationId,
+            title: 'Bob',
+            peerId: peerId,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('chat-camera-button')), findsOneWidget);
+  });
+
+  testWidgets(
+      'the camera button is hidden in the Nearby channel (peerId == null) '
+      '-- camera capture is DM-only, P3 Task 6b', (tester) async {
+    const nearbyId = MessageRepository.nearbyConversationId;
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ...testOverrides(),
+          conversationMessagesProvider(
+            nearbyId,
+          ).overrideWith((ref) => Stream.value(const <Message>[])),
+          myDeviceIdProvider.overrideWith((ref) async => myId),
+        ],
+        child: const MaterialApp(
+          home: ChatScreen(conversationId: nearbyId, title: 'Nearby'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('chat-camera-button')), findsNothing);
+  });
+
   testWidgets(
       "a kind:'file' message renders a FileCard (keyed by message id) "
       'instead of a text MessageBubble', (tester) async {

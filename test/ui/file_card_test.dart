@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:bluetooth_chat/app/providers.dart';
 import 'package:bluetooth_chat/data/app_database.dart' hide Contact;
 import 'package:bluetooth_chat/ui/chat/file_card.dart';
@@ -105,16 +107,18 @@ void main() {
 
   testWidgets(
       'complete with a localPath (incoming, on disk) shows the file icon, '
-      'size, and an Open/Share button', (tester) async {
+      'size, and an Open/Share button -- non-image mime, since an image '
+      'mime + localPath now renders the P3 Task 6b thumbnail instead (see '
+      "that group below)", (tester) async {
     await pump(
       tester,
       row: const FileRow(
         id: fileId,
-        name: 'photo.jpg',
-        mime: 'image/jpeg',
+        name: 'doc.pdf',
+        mime: 'application/pdf',
         size: 2048,
         sha256: '',
-        localPath: '/tmp/photo.jpg',
+        localPath: '/tmp/doc.pdf',
         direction: 'incoming',
         state: 'complete',
         bytesTransferred: 2048,
@@ -122,9 +126,9 @@ void main() {
       isMine: false,
     );
 
-    expect(find.text('photo.jpg'), findsOneWidget);
+    expect(find.text('doc.pdf'), findsOneWidget);
     expect(find.text('2.0 KB'), findsOneWidget);
-    expect(find.byIcon(Icons.image), findsOneWidget);
+    expect(find.byIcon(Icons.insert_drive_file), findsOneWidget);
     expect(find.byKey(const Key('file-card-open-msg-1')), findsOneWidget);
     expect(find.text('Sent'), findsNothing);
   });
@@ -188,5 +192,96 @@ void main() {
 
     expect(find.byIcon(Icons.error_outline), findsOneWidget);
     expect(find.textContaining('Cancelled'), findsOneWidget);
+  });
+
+  group('inline image thumbnail (P3 Task 6b)', () {
+    late Directory tempDir;
+
+    setUp(() {
+      tempDir = Directory.systemTemp.createTempSync('file_card_thumb_test_');
+    });
+
+    tearDown(() {
+      if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+    });
+
+    testWidgets(
+        'complete image/* row with a localPath renders the thumbnail (via '
+        "errorBuilder, since the temp file's bytes aren't a real image)",
+        (tester) async {
+      final file = File('${tempDir.path}/photo.jpg')
+        ..writeAsBytesSync([1, 2, 3, 4]);
+
+      await pump(
+        tester,
+        row: FileRow(
+          id: fileId,
+          name: 'photo.jpg',
+          mime: 'image/jpeg',
+          size: 4,
+          sha256: '',
+          localPath: file.path,
+          direction: 'incoming',
+          state: 'complete',
+          bytesTransferred: 4,
+        ),
+        isMine: false,
+      );
+
+      expect(
+        find.byKey(const Key('file-card-thumb-msg-1')),
+        findsOneWidget,
+      );
+      expect(find.text('photo.jpg'), findsOneWidget);
+      expect(find.byKey(const Key('file-card-open-msg-1')), findsOneWidget);
+    });
+
+    testWidgets(
+        'complete non-image row with a localPath does NOT render the '
+        'thumbnail -- unchanged icon path', (tester) async {
+      final file = File('${tempDir.path}/doc.pdf')
+        ..writeAsBytesSync([1, 2, 3, 4]);
+
+      await pump(
+        tester,
+        row: FileRow(
+          id: fileId,
+          name: 'doc.pdf',
+          mime: 'application/pdf',
+          size: 4,
+          sha256: '',
+          localPath: file.path,
+          direction: 'incoming',
+          state: 'complete',
+          bytesTransferred: 4,
+        ),
+        isMine: false,
+      );
+
+      expect(find.byKey(const Key('file-card-thumb-msg-1')), findsNothing);
+      expect(find.byIcon(Icons.insert_drive_file), findsOneWidget);
+    });
+
+    testWidgets(
+        'complete image/* row with no localPath (still transferring copy, '
+        'my own outgoing before persistence) does NOT render the thumbnail',
+        (tester) async {
+      await pump(
+        tester,
+        row: const FileRow(
+          id: fileId,
+          name: 'photo.jpg',
+          mime: 'image/jpeg',
+          size: 4,
+          sha256: '',
+          direction: 'outgoing',
+          state: 'complete',
+          bytesTransferred: 4,
+        ),
+      );
+
+      expect(find.byKey(const Key('file-card-thumb-msg-1')), findsNothing);
+      expect(find.byIcon(Icons.image), findsOneWidget);
+    });
   });
 }

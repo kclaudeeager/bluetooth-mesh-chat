@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:image_picker/image_picker.dart';
 
 import '../../app/providers.dart';
 import '../../core/identity/device_id.dart';
@@ -111,6 +112,47 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     }
   }
 
+  /// Thin, device-tested glue mirroring [_attach]: snaps a photo (via the
+  /// `image_picker` plugin's camera source, so this is NOT widget-tested)
+  /// and sends it as a file attachment in this DM, same as any other
+  /// attachment -- `ChatService.sendFileDm` carries the actual, unit-tested
+  /// send orchestration this just calls into. DM-only (mirrors [_attach]);
+  /// [widget.peerId] is guaranteed non-null by the camera button only being
+  /// shown for a DM (see `_ChatInputRow`).
+  ///
+  /// SCOPE (P3 Task 6b): photo capture only (`image/jpeg`). Video capture is
+  /// deliberately out of scope -- large video files are slow to move over
+  /// BLE's low throughput.
+  Future<void> _capturePhoto() async {
+    final peerId = widget.peerId;
+    if (peerId == null || _sending) return;
+
+    setState(() => _sending = true);
+    try {
+      final shot = await ImagePicker().pickImage(
+        source: ImageSource.camera,
+        imageQuality: 85,
+      );
+      if (shot == null) return;
+      final bytes = await shot.readAsBytes();
+
+      final chatService = await ref.read(chatServiceProvider.future);
+      await chatService.sendFileDm(
+        to: peerId,
+        name: 'photo-${DateTime.now().millisecondsSinceEpoch}.jpg',
+        mime: 'image/jpeg',
+        bytes: bytes,
+      );
+    } catch (_) {
+      // Mirrors _attach's posture: a failure this early (before any message
+      // row exists) has no persisted row to show a status on; a failure
+      // inside sendFileDm itself still leaves a message row the file
+      // card's failed state will reflect.
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
   void _scrollToBottomNextFrame() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!_scrollController.hasClients) return;
@@ -177,6 +219,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             sending: _sending,
             onSend: _send,
             onAttach: widget.peerId == null ? null : _attach,
+            onCamera: widget.peerId == null ? null : _capturePhoto,
             peerId: widget.peerId,
           ),
         ],
@@ -224,6 +267,7 @@ class _ChatInputRow extends ConsumerStatefulWidget {
     required this.sending,
     required this.onSend,
     this.onAttach,
+    this.onCamera,
     this.peerId,
   });
 
@@ -235,6 +279,12 @@ class _ChatInputRow extends ConsumerStatefulWidget {
   /// for the Nearby broadcast channel (file send is DM-only -- see the P3
   /// Task 5 brief), in which case no attach button is shown at all.
   final VoidCallback? onAttach;
+
+  /// Snaps a photo and sends it to this DM (see
+  /// `_ChatScreenState._capturePhoto`). `null` for the Nearby broadcast
+  /// channel (camera capture is DM-only, same posture as [onAttach] -- see
+  /// the P3 Task 6b brief), in which case no camera button is shown at all.
+  final VoidCallback? onCamera;
 
   /// Non-null for a DM -- gates the mic button (voice notes are DM-only,
   /// same posture as [onAttach]/file send) and is who `sendFileDm` targets.
@@ -394,6 +444,12 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
                 key: const Key('chat-attach-button'),
                 onPressed: widget.sending ? null : widget.onAttach,
                 icon: const Icon(Icons.attach_file),
+              ),
+            if (widget.onCamera != null)
+              IconButton(
+                key: const Key('chat-camera-button'),
+                onPressed: widget.sending ? null : widget.onCamera,
+                icon: const Icon(Icons.photo_camera),
               ),
             if (widget.peerId != null)
               IconButton(
