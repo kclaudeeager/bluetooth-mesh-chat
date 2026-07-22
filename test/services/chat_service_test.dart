@@ -616,6 +616,10 @@ void main() {
       // Message id and fileId are the same stable hex value.
       expect(rows.single.id, rows.single.fileId);
       expect(rows.single.body, 'photo.jpg');
+      // Status moved off the default 'sending' to 'sent' once the offer was
+      // dispatched (mirrors sendDm) — otherwise the Chats-tab tick would show
+      // a perpetual clock.
+      expect(rows.single.status, 'sent');
 
       // The transfer itself actually completed on B's side.
       final fileIdBytes = _hexToBytes(rows.single.fileId!);
@@ -651,6 +655,9 @@ void main() {
       final progress = a.fileTransfer.progressOf(fileIdBytes);
       expect(progress, isNotNull);
       expect(progress!.state, TransferState.failed);
+      // The message row reflects the failure (not stuck at 'sending'),
+      // mirroring sendDm's unknown-key path.
+      expect(rows.single.status, 'failed');
     });
   });
 }

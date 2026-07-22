@@ -472,19 +472,32 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
       // card that updates mid-transfer on the receiving side) is therefore
       // deferred; see `.superpowers/sdd/task-p3-t5-report.md`.
       unawaited(() async {
-        final path = await fileStorage.save(rf);
-        final hexId = FileRepository.hexOf(rf.fileId);
-        await fileRepository.setLocalPath(hexId, path);
-        final convo = await messageRepository.ensureDm(rf.from);
-        await messageRepository.appendIncoming(
-          messageId: hexId,
-          conversationId: convo.id,
-          senderId: rf.from.hex,
-          kind: 'file',
-          body: rf.name,
-          fileId: hexId,
-          createdAt: DateTime.now().millisecondsSinceEpoch,
-        );
+        try {
+          final path = await fileStorage.save(rf);
+          final hexId = FileRepository.hexOf(rf.fileId);
+          await fileRepository.setLocalPath(hexId, path);
+          final convo = await messageRepository.ensureDm(rf.from);
+          await messageRepository.appendIncoming(
+            messageId: hexId,
+            conversationId: convo.id,
+            senderId: rf.from.hex,
+            kind: 'file',
+            body: rf.name,
+            fileId: hexId,
+            createdAt: DateTime.now().millisecondsSinceEpoch,
+          );
+        } catch (e, st) {
+          // Disk/DB failure here (e.g. SQLITE_BUSY) must not become an
+          // uncaught async error — log it, mirroring ChatService/
+          // FileTransferService's _onDelivered handlers, so a failed persist
+          // is a recoverable, visible event rather than a silent drop.
+          developer.log(
+            'onFileReceived: failed to persist received file: $e',
+            name: 'providers',
+            error: e,
+            stackTrace: st,
+          );
+        }
       }());
     },
   );

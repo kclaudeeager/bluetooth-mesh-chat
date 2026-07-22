@@ -216,6 +216,18 @@ class ChatService {
       fileId: fileId,
       id: fileId,
     );
+    // Move the row off appendOutgoing's default 'sending' status, mirroring
+    // sendDm — otherwise the Chats-tab row's DeliveryTick shows a perpetual
+    // clock even after the file has sent or failed. FileTransferService.
+    // sendFile marks the transfer 'failed' synchronously when the recipient's
+    // X25519 key is unknown (no plaintext fallback); otherwise the OFFER was
+    // dispatched and the transfer is under way. Byte-level progress/completion
+    // is surfaced separately by the file card (fileTransferProgressProvider);
+    // this status only drives the conversation-list tick, exactly as a text
+    // DM's 'sent'/'failed' does.
+    final failed =
+        fileTransfer.progressOf(handle.fileId)?.state == TransferState.failed;
+    await messages.markStatus(fileId, failed ? 'failed' : 'sent');
   }
 
   Future<void> _onDelivered(Packet p) async {
