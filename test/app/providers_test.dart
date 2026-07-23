@@ -186,7 +186,7 @@ void main() {
       final aId = await systemA.identity.deviceId;
       final bId = await systemB.identity.deviceId;
       expect(aId, isNot(bId));
-      expect(aId.hex, hasLength(16));
+      expect(aId.hex, hasLength(32));
 
       // Link the two simulated transports *after* both routers have
       // started: MeshRouter reacts to the resulting PeerEvent by announcing
@@ -236,7 +236,7 @@ void main() {
 
       // Identity really loaded (a non-null, well-formed deviceId).
       final deviceId = await system.identity.deviceId;
-      expect(deviceId.hex, hasLength(16));
+      expect(deviceId.hex, hasLength(32));
 
       // The convenience per-field providers resolve to the SAME instances
       // chatSystemProvider constructed — proving they're projections, not
