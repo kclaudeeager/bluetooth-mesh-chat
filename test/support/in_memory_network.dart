@@ -11,6 +11,13 @@ class InMemoryNetwork {
   final Map<String, InMemoryTransport> _nodes = {};
   int mtu = 512;
 
+  // Deterministic frame loss for a single directed link (see `dropAfter`),
+  // keyed "from->to". A present entry counts down: each frame sent on that
+  // directed link decrements it, and once it reaches zero every subsequent
+  // frame on that link is silently discarded (as if it never arrived) until
+  // the entry is cleared. No entry (the common case) means "never drop".
+  final Map<String, int> _allowRemaining = {};
+
   InMemoryTransport node(String name) =>
       _nodes.putIfAbsent(name, () => InMemoryTransport._(name, this));
 
@@ -24,9 +31,31 @@ class InMemoryNetwork {
     _nodes[b]!._disconnect(a);
   }
 
+  /// From now on, allow exactly [allowCount] more frames through on the
+  /// directed link `from -> to`, then silently drop every frame after that
+  /// (simulating a link that goes lossy mid-stream, independent of the real
+  /// per-peer rate limiter). Counts raw link frames (post-fragmentation), not
+  /// logical packets — fine for tests that keep payloads within one MTU so
+  /// each packet is exactly one frame. Call [clearDrop] to stop dropping.
+  void dropAfter(String from, String to, int allowCount) {
+    _allowRemaining['$from->$to'] = allowCount;
+  }
+
+  /// Stops dropping frames on the directed link `from -> to` (a no-op if
+  /// nothing was being dropped).
+  void clearDrop(String from, String to) {
+    _allowRemaining.remove('$from->$to');
+  }
+
   void _deliver(String from, String to, Uint8List frame) {
     final target = _nodes[to];
     if (target == null) return;
+    final key = '$from->$to';
+    final remaining = _allowRemaining[key];
+    if (remaining != null) {
+      if (remaining <= 0) return; // link is lossy now; drop this frame
+      _allowRemaining[key] = remaining - 1;
+    }
     scheduleMicrotask(() {
       if (target._peers.contains(from)) {
         target._inbound.add(InboundFrame(from, frame));

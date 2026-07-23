@@ -10,6 +10,10 @@
 	<string>Bluetooth Chat advertises over Bluetooth so nearby devices can reach you and relay messages through your device.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Bluetooth Chat uses the camera to scan a contact's QR code and verify their identity.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Bluetooth Chat uses the microphone to record voice messages.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Bluetooth Chat hosts a temporary local web page over Wi-Fi so a nearby device without the app can download the file you share via its QR code.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>

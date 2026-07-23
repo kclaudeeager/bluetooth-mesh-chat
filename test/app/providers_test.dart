@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:bluetooth_chat/app/null_transport.dart';
 import 'package:bluetooth_chat/app/providers.dart';
 import 'package:bluetooth_chat/data/app_database.dart';
+import 'package:bluetooth_chat/data/file_repository.dart';
 import 'package:bluetooth_chat/data/message_repository.dart';
 import 'package:bluetooth_chat/services/identity_store.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
@@ -118,6 +120,13 @@ ProviderContainer _buildContainer(Transport transport, {Duration? startTimeout})
       }),
       secureStorageProvider.overrideWithValue(FakeSecureStorage()),
       transportProvider.overrideWithValue(transport),
+      fileStorageDirectoryProvider.overrideWith((ref) async {
+        final dir = Directory.systemTemp.createTempSync('providers_test_files');
+        ref.onDispose(() {
+          if (dir.existsSync()) dir.deleteSync(recursive: true);
+        });
+        return dir;
+      }),
       if (startTimeout != null)
         startTimeoutProvider.overrideWithValue(startTimeout),
     ],
@@ -260,6 +269,60 @@ void main() {
         conversationMessagesProvider(MessageRepository.nearbyConversationId),
       );
       expect(nearbyMessages.single.body, 'hello nearby');
+    });
+  });
+
+  group('file transfer providers', () {
+    test(
+        'fileTransferServiceProvider/fileRepositoryProvider project the same '
+        'instances chatSystemProvider constructed, and '
+        'fileTransferProgressProvider reflects a completed receive end-to-end',
+        () async {
+      final net = InMemoryNetwork();
+      final containerA = _buildContainer(net.node('A'));
+      final containerB = _buildContainer(net.node('B'));
+
+      final systemA = await containerA.read(chatSystemProvider.future);
+      final systemB = await containerB.read(chatSystemProvider.future);
+
+      final fileTransferB =
+          await containerB.read(fileTransferServiceProvider.future);
+      final fileRepositoryB =
+          await containerB.read(fileRepositoryProvider.future);
+      expect(identical(fileTransferB, systemB.fileTransfer), isTrue);
+      expect(identical(fileRepositoryB, systemB.fileRepository), isTrue);
+
+      final aId = await systemA.identity.deviceId;
+      final bId = await systemB.identity.deviceId;
+      net.link('A', 'B');
+      await settle();
+
+      final bytes = Uint8List.fromList(List.generate(50, (i) => i));
+      final handle = await systemA.fileTransfer.sendFile(
+        to: bId,
+        name: 'note.txt',
+        mime: 'text/plain',
+        bytes: bytes,
+      );
+      await settle(30);
+
+      final hexId = FileRepository.hexOf(handle.fileId);
+      final progress = await _readStream(
+        containerB,
+        fileTransferProgressProvider(hexId),
+      );
+      expect(progress, isNotNull);
+      expect(progress!.state, 'complete');
+      expect(progress.localPath, isNotNull);
+      expect(progress.direction, 'incoming');
+
+      // A's own persisted row also reached complete.
+      final aRow = await systemA.fileRepository.byId(hexId);
+      expect(aRow, isNotNull);
+      expect(aRow!.state, 'complete');
+      // aId is unused otherwise; keep the sanity check that identities
+      // differ (mirrors the DM test above).
+      expect(aId, isNot(bId));
     });
   });
 

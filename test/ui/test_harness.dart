@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:bluetooth_chat/app/providers.dart';
 import 'package:bluetooth_chat/data/app_database.dart';
 import 'package:drift/native.dart';
@@ -22,6 +24,12 @@ import '../support/fake_secure_storage.dart';
 ///   placeholder `HomeScreen` builds in Phase 2b Task 3 reads it yet, but
 ///   overriding it up front means the real on-device `AppDatabase.connect()`
 ///   is never at risk of being constructed if that changes later.
+/// - [fileStorageDirectoryProvider] is overridden with a fresh temp
+///   directory: `chatSystemProvider` now resolves this (to build a
+///   `FileStorage`) as part of composing, and `path_provider`'s real
+///   `getApplicationDocumentsDirectory()` isn't available under `flutter
+///   test`'s host platform -- without this override, EVERY widget test that
+///   reaches `chatSystemProvider` would throw a `MissingPluginException`.
 List<Override> testOverrides({
   FakeSecureStorage? storage,
   FakeBlePermissions? blePermissions,
@@ -35,6 +43,13 @@ List<Override> testOverrides({
       final db = AppDatabase(NativeDatabase.memory());
       ref.onDispose(db.close);
       return db;
+    }),
+    fileStorageDirectoryProvider.overrideWith((ref) async {
+      final dir = Directory.systemTemp.createTempSync('bchat_test_files');
+      ref.onDispose(() {
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      });
+      return dir;
     }),
   ];
 }

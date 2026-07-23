@@ -7,11 +7,14 @@ import 'package:cryptography/cryptography.dart' show SecretBoxAuthenticationErro
 
 import '../core/crypto/crypto_box.dart';
 import '../core/crypto/random_bytes.dart';
+import '../core/file/file_transfer_service.dart';
 import '../core/identity/device_id.dart';
 import '../core/identity/identity.dart';
 import '../core/mesh/contact_store.dart';
 import '../core/mesh/mesh_router.dart';
 import '../core/protocol/packet.dart';
+import '../data/file_repository.dart';
+import '../data/file_storage.dart';
 import '../data/message_repository.dart';
 
 /// Wires Phase 1's `CryptoBox` E2E encryption into the live message flow
@@ -56,6 +59,9 @@ class ChatService {
   final MeshRouter router;
   final ContactStore contacts;
   final MessageRepository messages;
+  final FileTransferService fileTransfer;
+  final FileRepository fileRepository;
+  final FileStorage fileStorage;
   final CryptoBox crypto;
   final int Function() _clock;
 
@@ -65,11 +71,20 @@ class ChatService {
   /// [clock] returns unix-epoch **seconds** (matching `Packet.timestamp`'s
   /// unit and `PacketBuilder`'s default clock) — defaults to wall-clock
   /// time. Tests may inject a deterministic clock.
+  ///
+  /// [fileRepository]/[fileStorage] are injected (rather than this class
+  /// constructing its own) so [sendFileDm] can persist the sender's own
+  /// outgoing media to disk on the same `FileStorage`/`FileRepository`
+  /// instances the composition root uses for incoming files — see
+  /// [sendFileDm]'s doc.
   ChatService({
     required this.identity,
     required this.router,
     required this.contacts,
     required this.messages,
+    required this.fileTransfer,
+    required this.fileRepository,
+    required this.fileStorage,
     CryptoBox? crypto,
     int Function()? clock,
   })  : crypto = crypto ?? CryptoBox(),
@@ -170,6 +185,102 @@ class ChatService {
       timestamp: ts,
     );
     await messages.markStatus(msg.id, 'sent');
+  }
+
+  /// Sends [bytes] as a file attachment in a DM to [to], via
+  /// [FileTransferService.sendFile] (chunked, encrypted transfer — see that
+  /// class), and records it as a `kind:'file'` outgoing chat message so it
+  /// shows up in the DM timeline.
+  ///
+  /// The message id AND `fileId` are both set to the transfer's hex file id
+  /// (`FileRepository.hexOf(handle.fileId)`) — stable and dedup-friendly,
+  /// mirroring how `sendDm` reuses the wire `messageId` for its outgoing
+  /// row. Live progress for this message is read reactively off
+  /// `fileTransferProgressProvider(fileId)` (backed by `FileRepository`,
+  /// populated by the composition root's `fileTransfer.events` listener) —
+  /// this method itself does not need to await the transfer's completion.
+  ///
+  /// If [to]'s X25519 key isn't known, `FileTransferService.sendFile`
+  /// already marks the transfer `failed` and sends nothing (no plaintext
+  /// fallback — same posture as `sendDm`); the message row is still created
+  /// so the failure is visible in the chat via the file card's failed state.
+  ///
+  /// ## Persisting the sender's own outgoing copy
+  ///
+  /// Beyond the encrypted transfer, [bytes] are ALSO written to disk locally
+  /// via [fileStorage.saveBytes] and recorded via
+  /// [fileRepository.saveOutgoingCopy] — this is what lets the sender
+  /// themselves replay a voice note or preview a photo they just sent (a
+  /// `FileRow`/`VoiceMessageBubble` otherwise only ever gets a `localPath`
+  /// for an INCOMING file). This happens unconditionally (even if the
+  /// transfer above failed) since the bytes are already in hand locally
+  /// regardless of whether they reached the peer. See
+  /// `FileRepository.saveOutgoingCopy`'s doc for why it's safe to call this
+  /// in any order relative to the composition root's
+  /// `fileTransfer.events` -> `FileRepository.upsert` listener.
+  Future<void> sendFileDm({
+    required DeviceId to,
+    required String name,
+    required String mime,
+    required Uint8List bytes,
+  }) async {
+    final selfId = await _self();
+    final convo = await messages.ensureDm(to);
+    final handle = await fileTransfer.sendFile(
+      to: to,
+      name: name,
+      mime: mime,
+      bytes: bytes,
+    );
+    final fileId = FileRepository.hexOf(handle.fileId);
+    await messages.appendOutgoing(
+      conversationId: convo.id,
+      senderId: selfId.hex,
+      kind: 'file',
+      body: name,
+      fileId: fileId,
+      id: fileId,
+    );
+
+    // Best-effort: this local replay copy is a nice-to-have (see the class
+    // doc above), NOT part of the actual encrypted transfer -- a failure
+    // here (e.g. disk full/IO error writing the sender's own copy) must
+    // never strand the message row at 'sending' by propagating past the
+    // markStatus call below.
+    try {
+      final localPath = await fileStorage.saveBytes(
+        id: fileId,
+        name: name,
+        bytes: bytes,
+      );
+      await fileRepository.saveOutgoingCopy(
+        id: fileId,
+        name: name,
+        mime: mime,
+        size: bytes.length,
+        localPath: localPath,
+      );
+    } catch (e, st) {
+      developer.log(
+        'ChatService: failed to persist outgoing copy for $fileId: $e',
+        name: 'ChatService',
+        error: e,
+        stackTrace: st,
+      );
+    }
+
+    // Move the row off appendOutgoing's default 'sending' status, mirroring
+    // sendDm — otherwise the Chats-tab row's DeliveryTick shows a perpetual
+    // clock even after the file has sent or failed. FileTransferService.
+    // sendFile marks the transfer 'failed' synchronously when the recipient's
+    // X25519 key is unknown (no plaintext fallback); otherwise the OFFER was
+    // dispatched and the transfer is under way. Byte-level progress/completion
+    // is surfaced separately by the file card (fileTransferProgressProvider);
+    // this status only drives the conversation-list tick, exactly as a text
+    // DM's 'sent'/'failed' does.
+    final failed =
+        fileTransfer.progressOf(handle.fileId)?.state == TransferState.failed;
+    await messages.markStatus(fileId, failed ? 'failed' : 'sent');
   }
 
   Future<void> _onDelivered(Packet p) async {

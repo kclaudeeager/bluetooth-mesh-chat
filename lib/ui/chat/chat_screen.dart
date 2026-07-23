@@ -1,10 +1,17 @@
+import 'dart:async';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:image_picker/image_picker.dart';
 
 import '../../app/providers.dart';
 import '../../core/identity/device_id.dart';
 import '../../data/app_database.dart' hide Contact;
+import '../../services/voice_recorder.dart';
+import 'file_card.dart';
 import 'message_bubble.dart';
+import 'voice_message_bubble.dart';
 
 /// One conversation's message list + input row.
 ///
@@ -69,6 +76,89 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     }
   }
 
+  /// Thin, device-tested glue: picks a file (via the `file_picker` plugin,
+  /// so this is NOT widget-tested -- see `ChatService.sendFileDm`, which
+  /// carries the actual, unit-tested send orchestration this just calls
+  /// into) and sends it as a file attachment in this DM. DM-only (mirrors
+  /// [_send]'s peerId branch); [widget.peerId] is guaranteed non-null by
+  /// the attach button only being shown/enabled for a DM (see
+  /// `_ChatInputRow`).
+  Future<void> _attach() async {
+    final peerId = widget.peerId;
+    if (peerId == null || _sending) return;
+
+    setState(() => _sending = true);
+    try {
+      final result = await FilePicker.pickFiles();
+      final files = result?.files ?? const [];
+      if (files.isEmpty) return;
+      final picked = files.first;
+      final bytes = await picked.readAsBytes();
+
+      final chatService = await ref.read(chatServiceProvider.future);
+      await chatService.sendFileDm(
+        to: peerId,
+        name: picked.name,
+        mime: mimeTypeForFileName(picked.name),
+        bytes: bytes,
+      );
+    } catch (_) {
+      // Mirrors _send's posture: a failure this early (before any message
+      // row exists) has no persisted row to show a status on; a failure
+      // inside sendFileDm itself still leaves a message row the file
+      // card's failed state will reflect.
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  /// Thin, device-tested glue mirroring [_attach]: snaps a photo (via the
+  /// `image_picker` plugin's camera source, so this is NOT widget-tested)
+  /// and sends it as a file attachment in this DM, same as any other
+  /// attachment -- `ChatService.sendFileDm` carries the actual, unit-tested
+  /// send orchestration this just calls into. DM-only (mirrors [_attach]);
+  /// [widget.peerId] is guaranteed non-null by the camera button only being
+  /// shown for a DM (see `_ChatInputRow`).
+  ///
+  /// SCOPE (P3 Task 6b): photo capture only (`image/jpeg`). Video capture is
+  /// deliberately out of scope -- large video files are slow to move over
+  /// BLE's low throughput.
+  Future<void> _capturePhoto() async {
+    final peerId = widget.peerId;
+    if (peerId == null || _sending) return;
+
+    setState(() => _sending = true);
+    try {
+      // Downscale + compress at capture time. Full-resolution phone photos
+      // are several MB, which over the chunked BLE mesh would take minutes;
+      // capping the long edge at 1600px + JPEG q85 brings a photo down to a
+      // few hundred KB while staying perfectly legible on a phone screen.
+      final shot = await ImagePicker().pickImage(
+        source: ImageSource.camera,
+        maxWidth: 1600,
+        maxHeight: 1600,
+        imageQuality: 85,
+      );
+      if (shot == null) return;
+      final bytes = await shot.readAsBytes();
+
+      final chatService = await ref.read(chatServiceProvider.future);
+      await chatService.sendFileDm(
+        to: peerId,
+        name: 'photo-${DateTime.now().millisecondsSinceEpoch}.jpg',
+        mime: 'image/jpeg',
+        bytes: bytes,
+      );
+    } catch (_) {
+      // Mirrors _attach's posture: a failure this early (before any message
+      // row exists) has no persisted row to show a status on; a failure
+      // inside sendFileDm itself still leaves a message row the file
+      // card's failed state will reflect.
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
   void _scrollToBottomNextFrame() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!_scrollController.hasClients) return;
@@ -120,6 +210,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   itemBuilder: (context, index) {
                     final message = messages[index];
                     final isMine = myId != null && message.senderId == myId.hex;
+                    if (message.kind == 'file') {
+                      return _FileMessage(message: message, isMine: isMine);
+                    }
                     return MessageBubble(message: message, isMine: isMine);
                   },
                 );
@@ -131,6 +224,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             controller: _controller,
             sending: _sending,
             onSend: _send,
+            onAttach: widget.peerId == null ? null : _attach,
+            onCamera: widget.peerId == null ? null : _capturePhoto,
+            peerId: widget.peerId,
           ),
         ],
       ),
@@ -138,31 +234,241 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   }
 }
 
-class _ChatInputRow extends StatelessWidget {
+/// Renders one `kind:'file'` chat message: an `audio/*` file (a voice note
+/// -- see the P3 Task 6 brief) as a [VoiceMessageBubble], anything else as
+/// the existing [FileCard].
+///
+/// The mime lives on the `files` row, not the `Message` itself, so this
+/// watches `fileTransferProgressProvider(fileId)` just to read `mime` and
+/// pick the right child -- [FileCard]/[VoiceMessageBubble] each watch the
+/// same (family-cached, so this isn't a second subscription) provider again
+/// for their own rendering. Before any row exists yet (e.g. the brief
+/// instant between `sendFileDm` creating the message and the transfer's
+/// first progress event landing), this falls back to [FileCard] -- the same
+/// "no row yet" placeholder it already shows for a non-audio file.
+class _FileMessage extends ConsumerWidget {
+  const _FileMessage({required this.message, required this.isMine});
+
+  final Message message;
+  final bool isMine;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final fileId = message.fileId;
+    final rowAsync = fileId == null
+        ? const AsyncValue<FileRow?>.data(null)
+        : ref.watch(fileTransferProgressProvider(fileId));
+
+    final mime = rowAsync.value?.mime;
+    if (mime != null && mime.startsWith('audio/')) {
+      return VoiceMessageBubble(message: message, isMine: isMine);
+    }
+    return FileCard(message: message, isMine: isMine);
+  }
+}
+
+class _ChatInputRow extends ConsumerStatefulWidget {
   const _ChatInputRow({
     required this.controller,
     required this.sending,
     required this.onSend,
+    this.onAttach,
+    this.onCamera,
+    this.peerId,
   });
 
   final TextEditingController controller;
   final bool sending;
   final VoidCallback onSend;
 
+  /// Attaches a file to this DM (see `_ChatScreenState._attach`). `null`
+  /// for the Nearby broadcast channel (file send is DM-only -- see the P3
+  /// Task 5 brief), in which case no attach button is shown at all.
+  final VoidCallback? onAttach;
+
+  /// Snaps a photo and sends it to this DM (see
+  /// `_ChatScreenState._capturePhoto`). `null` for the Nearby broadcast
+  /// channel (camera capture is DM-only, same posture as [onAttach] -- see
+  /// the P3 Task 6b brief), in which case no camera button is shown at all.
+  final VoidCallback? onCamera;
+
+  /// Non-null for a DM -- gates the mic button (voice notes are DM-only,
+  /// same posture as [onAttach]/file send) and is who `sendFileDm` targets.
+  final DeviceId? peerId;
+
+  @override
+  ConsumerState<_ChatInputRow> createState() => _ChatInputRowState();
+}
+
+class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
+  bool _recording = false;
+  Duration _elapsed = Duration.zero;
+  Timer? _timer;
+
+  /// `true` once [dispose] has run. Checked (instead of relying solely on
+  /// `mounted`) across the awaits in [_startRecording] so a widget disposed
+  /// while `hasPermission()`/`start()` are in flight reliably tears down
+  /// whatever the recorder ends up doing -- see [dispose]'s doc.
+  bool _disposed = false;
+
+  /// The [VoiceRecorder] a recording in progress was started on, captured
+  /// here (rather than re-read from `ref` in [dispose], which may not be
+  /// safe once this state is disposed) so [dispose] can cancel it if the
+  /// user navigates away mid-recording instead of stopping/canceling first
+  /// -- otherwise the underlying `record` plugin session stays live and the
+  /// mic keeps recording indefinitely with nothing left able to stop it.
+  VoiceRecorder? _activeRecorder;
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _disposed = true;
+    final recorder = _activeRecorder;
+    if (_recording && recorder != null) {
+      unawaited(recorder.cancel());
+    }
+    super.dispose();
+  }
+
+  Future<void> _startRecording() async {
+    final peerId = widget.peerId;
+    if (peerId == null || widget.sending || _recording) return;
+
+    final recorder = ref.read(voiceRecorderProvider);
+    final hasPermission = await recorder.hasPermission();
+    if (_disposed) return;
+    if (!hasPermission) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Microphone permission is required to record a voice message.',
+            ),
+          ),
+        );
+      }
+      return;
+    }
+
+    await recorder.start();
+    if (_disposed) {
+      // The widget was disposed while start() was in flight: nothing will
+      // ever call stop()/cancel() on this recorder otherwise, so tear it
+      // down here rather than leaving it recording forever.
+      unawaited(recorder.cancel());
+      return;
+    }
+    _activeRecorder = recorder;
+    setState(() {
+      _recording = true;
+      _elapsed = Duration.zero;
+    });
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      setState(() => _elapsed += const Duration(seconds: 1));
+    });
+  }
+
+  Future<void> _stopAndSend() async {
+    final peerId = widget.peerId;
+    _timer?.cancel();
+    _timer = null;
+
+    final recorder = ref.read(voiceRecorderProvider);
+    final bytes = await recorder.stop();
+    _activeRecorder = null;
+    if (mounted) setState(() => _recording = false);
+    if (peerId == null || bytes == null) return;
+
+    try {
+      final chatService = await ref.read(chatServiceProvider.future);
+      await chatService.sendFileDm(
+        to: peerId,
+        name: 'voice-${DateTime.now().millisecondsSinceEpoch}.m4a',
+        mime: 'audio/mp4',
+        bytes: bytes,
+      );
+    } catch (_) {
+      // Mirrors _ChatScreenState._attach's posture: a failure dispatching
+      // the send has no persisted row to show a status on if it happens
+      // before sendFileDm's own message row is created; a failure inside
+      // sendFileDm itself still leaves a message row the (voice) file
+      // card's failed state will reflect.
+    }
+  }
+
+  Future<void> _cancelRecording() async {
+    _timer?.cancel();
+    _timer = null;
+    final recorder = ref.read(voiceRecorderProvider);
+    await recorder.cancel();
+    _activeRecorder = null;
+    if (mounted) setState(() => _recording = false);
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (_recording) {
+      return SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+          child: Row(
+            children: [
+              IconButton(
+                key: const Key('chat-recording-cancel-button'),
+                onPressed: _cancelRecording,
+                icon: const Icon(Icons.delete_outline),
+              ),
+              Expanded(
+                child: Center(
+                  child: Text(
+                    _formatElapsed(_elapsed),
+                    key: const Key('chat-recording-timer'),
+                  ),
+                ),
+              ),
+              IconButton(
+                key: const Key('chat-recording-stop-button'),
+                onPressed: _stopAndSend,
+                icon: const Icon(Icons.stop_circle),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
     return SafeArea(
       top: false,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
         child: Row(
           children: [
+            if (widget.onAttach != null)
+              IconButton(
+                key: const Key('chat-attach-button'),
+                onPressed: widget.sending ? null : widget.onAttach,
+                icon: const Icon(Icons.attach_file),
+              ),
+            if (widget.onCamera != null)
+              IconButton(
+                key: const Key('chat-camera-button'),
+                onPressed: widget.sending ? null : widget.onCamera,
+                icon: const Icon(Icons.photo_camera),
+              ),
+            if (widget.peerId != null)
+              IconButton(
+                key: const Key('chat-mic-button'),
+                onPressed: widget.sending ? null : _startRecording,
+                icon: const Icon(Icons.mic),
+              ),
             Expanded(
               child: TextField(
                 key: const Key('chat-input-field'),
-                controller: controller,
+                controller: widget.controller,
                 textInputAction: TextInputAction.send,
-                onSubmitted: (_) => onSend(),
+                onSubmitted: (_) => widget.onSend(),
                 decoration: const InputDecoration(
                   hintText: 'Message',
                   isDense: true,
@@ -179,8 +485,8 @@ class _ChatInputRow extends StatelessWidget {
             const SizedBox(width: 8),
             IconButton(
               key: const Key('chat-send-button'),
-              onPressed: sending ? null : onSend,
-              icon: sending
+              onPressed: widget.sending ? null : widget.onSend,
+              icon: widget.sending
                   ? const SizedBox(
                       width: 20,
                       height: 20,
@@ -193,6 +499,13 @@ class _ChatInputRow extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Formats [d] as a bare `m:ss` elapsed-recording label (e.g. `0:07`).
+String _formatElapsed(Duration d) {
+  final minutes = d.inMinutes;
+  final seconds = d.inSeconds % 60;
+  return '$minutes:${seconds.toString().padLeft(2, '0')}';
 }
 
 /// Friendly fallback for a `conversationMessagesProvider` `AsyncError` --
@@ -223,5 +536,55 @@ class _ChatErrorState extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+/// Best-effort MIME type from [fileName]'s extension (case-insensitive),
+/// covering the common types a user is likely to attach; falls back to
+/// `application/octet-stream` (the generic "unknown binary" type) for
+/// anything else. `file_picker` doesn't resolve MIME types itself, and
+/// pulling in a full MIME-sniffing package for this one lookup isn't
+/// warranted -- this is deliberately a small, explicit table.
+String mimeTypeForFileName(String fileName) {
+  final dot = fileName.lastIndexOf('.');
+  if (dot < 0 || dot == fileName.length - 1) {
+    return 'application/octet-stream';
+  }
+  final ext = fileName.substring(dot + 1).toLowerCase();
+  switch (ext) {
+    case 'jpg':
+    case 'jpeg':
+      return 'image/jpeg';
+    case 'png':
+      return 'image/png';
+    case 'gif':
+      return 'image/gif';
+    case 'webp':
+      return 'image/webp';
+    case 'heic':
+      return 'image/heic';
+    case 'mp4':
+      return 'video/mp4';
+    case 'mov':
+      return 'video/quicktime';
+    case 'mp3':
+      return 'audio/mpeg';
+    case 'm4a':
+      return 'audio/mp4';
+    case 'wav':
+      return 'audio/wav';
+    case 'pdf':
+      return 'application/pdf';
+    case 'txt':
+      return 'text/plain';
+    case 'doc':
+      return 'application/msword';
+    case 'docx':
+      return 'application/vnd.openxmlformats-officedocument'
+          '.wordprocessingml.document';
+    case 'zip':
+      return 'application/zip';
+    default:
+      return 'application/octet-stream';
   }
 }

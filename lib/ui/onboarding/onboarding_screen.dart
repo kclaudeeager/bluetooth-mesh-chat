@@ -138,18 +138,14 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           Text(
-            'Bluetooth Chat needs Bluetooth and nearby-device permissions '
-            'to find and talk to other devices nearby.',
+            'Bluetooth Chat uses Bluetooth to find and talk to nearby devices. '
+            "You'll be asked to allow it — on iPhone and iPad the prompt may "
+            'appear the first time the app connects. You can continue now and '
+            'grant it whenever you are ready.',
             style: Theme.of(context).textTheme.bodyMedium,
           ),
           const SizedBox(height: 24),
-          if (status == null)
-            FilledButton(
-              key: const Key('onboarding-request-permission-button'),
-              onPressed: _requestingPermission ? null : _requestPermissions,
-              child: const Text('Grant access'),
-            )
-          else if (status == BlePermissionStatus.granted) ...[
+          if (status == BlePermissionStatus.granted) ...[
             const Text(
               key: Key('onboarding-permission-status-granted'),
               'Permissions granted.',
@@ -161,35 +157,50 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
               child: const Text('Get started'),
             ),
           ] else ...[
-            Text(
-              key: const Key('onboarding-permission-status-denied'),
-              status == BlePermissionStatus.permanentlyDenied
-                  ? 'Bluetooth permission was denied. Please enable '
-                        'Bluetooth for this app in Settings to continue.'
-                  : 'Permission denied. Bluetooth Chat cannot find nearby '
-                        'devices without it.',
-            ),
-            const SizedBox(height: 16),
-            if (status == BlePermissionStatus.permanentlyDenied)
+            if (status == null)
               FilledButton(
-                key: const Key('onboarding-open-settings-button'),
-                onPressed: _openSettings,
-                child: const Text('Open Settings'),
+                key: const Key('onboarding-request-permission-button'),
+                onPressed: _requestingPermission ? null : _requestPermissions,
+                child: const Text('Grant Bluetooth access'),
               )
-            else
-              FilledButton(
-                key: const Key('onboarding-retry-permission-button'),
-                onPressed: _requestingPermission ? null : _requestPermissions,
-                child: const Text('Try again'),
+            else ...[
+              Text(
+                key: const Key('onboarding-permission-status-denied'),
+                status == BlePermissionStatus.permanentlyDenied
+                    ? 'Bluetooth permission is off. You can enable it in '
+                          'Settings, or continue — the app will ask again the '
+                          'first time it uses Bluetooth.'
+                    : 'Permission not granted yet. You can try again, or '
+                          'continue — the app will ask again the first time it '
+                          'uses Bluetooth.',
               ),
-            if (status == BlePermissionStatus.permanentlyDenied) ...[
-              const SizedBox(height: 8),
-              TextButton(
-                key: const Key('onboarding-retry-permission-button'),
-                onPressed: _requestingPermission ? null : _requestPermissions,
-                child: const Text('Try again'),
-              ),
+              const SizedBox(height: 16),
+              if (status == BlePermissionStatus.permanentlyDenied)
+                FilledButton(
+                  key: const Key('onboarding-open-settings-button'),
+                  onPressed: _openSettings,
+                  child: const Text('Open Settings'),
+                )
+              else
+                FilledButton(
+                  key: const Key('onboarding-retry-permission-button'),
+                  onPressed:
+                      _requestingPermission ? null : _requestPermissions,
+                  child: const Text('Try again'),
+                ),
             ],
+            const SizedBox(height: 8),
+            // Always let the user proceed. The app tolerates Bluetooth being
+            // off (the mesh simply won't connect until it's granted/on), and
+            // on iOS the real system Bluetooth prompt is triggered by the
+            // transport when Home starts it — so gating onboarding on a grant
+            // would trap iOS users, for whom permission_handler's Bluetooth
+            // request does not reliably show the system prompt.
+            TextButton(
+              key: const Key('onboarding-continue-anyway-button'),
+              onPressed: _finish,
+              child: const Text('Continue'),
+            ),
           ],
         ],
       ),

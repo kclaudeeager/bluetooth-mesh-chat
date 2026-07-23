@@ -8,6 +8,8 @@ import 'package:bluetooth_chat/data/app_database.dart' hide Contact;
 import 'package:bluetooth_chat/data/message_repository.dart';
 import 'package:bluetooth_chat/ui/home/home_screen.dart';
 import 'package:bluetooth_chat/ui/widgets/delivery_tick.dart';
+import 'package:bluetooth_low_energy/bluetooth_low_energy.dart'
+    show BluetoothLowEnergyState;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -311,6 +313,33 @@ void main() {
   );
 
   testWidgets(
+    'Tapping the webshare AppBar action pushes ShareScreen',
+    (tester) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationsProvider.overrideWith(
+              (ref) => Stream.value(const <Conversation>[]),
+            ),
+          ],
+          child: MaterialApp(home: HomeScreen(displayName: 'Alice')),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('home-webshare-button')), findsOneWidget);
+      expect(find.byKey(const Key('share-screen')), findsNothing);
+
+      await tester.tap(find.byKey(const Key('home-webshare-button')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('share-screen')), findsOneWidget);
+      expect(find.byKey(const Key('home-screen')), findsNothing);
+    },
+  );
+
+  testWidgets(
     'Tapping the Nearby broadcast tile opens the Nearby channel ChatScreen',
     (tester) async {
       await tester.pumpWidget(
@@ -353,4 +382,99 @@ void main() {
       await settleDriftWatchTeardown(tester);
     },
   );
+
+  group('Bluetooth status banner', () {
+    // Overrides bleRadioStateProvider directly with a fixed state -- this
+    // never touches the real `bluetooth_low_energy` plugin (BleTransport is
+    // never constructed; transportProvider itself is never even read here).
+    Future<void> pumpWithState(
+      WidgetTester tester,
+      BluetoothLowEnergyState? state,
+    ) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationsProvider.overrideWith(
+              (ref) => Stream.value(const <Conversation>[]),
+            ),
+            bleRadioStateProvider.overrideWith((ref) => Stream.value(state)),
+          ],
+          child: MaterialApp(home: HomeScreen(displayName: 'Alice')),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    InkWell bannerInkWell(WidgetTester tester) => tester.widget<InkWell>(
+      find.descendant(
+        of: find.byKey(const Key('bluetooth-status-banner')),
+        matching: find.byType(InkWell),
+      ),
+    );
+
+    testWidgets(
+      'poweredOn shows the "searching" message and is not tappable',
+      (tester) async {
+        await pumpWithState(tester, BluetoothLowEnergyState.poweredOn);
+
+        expect(
+          find.byKey(const Key('bluetooth-status-banner')),
+          findsOneWidget,
+        );
+        expect(
+          find.text('Bluetooth on — searching for devices'),
+          findsOneWidget,
+        );
+        expect(bannerInkWell(tester).onTap, isNull);
+      },
+    );
+
+    testWidgets(
+      'poweredOff shows the "turn it on" message and is tappable',
+      (tester) async {
+        await pumpWithState(tester, BluetoothLowEnergyState.poweredOff);
+
+        expect(
+          find.text('Bluetooth off — turn it on in Settings'),
+          findsOneWidget,
+        );
+        expect(bannerInkWell(tester).onTap, isNotNull);
+      },
+    );
+
+    testWidgets(
+      'unauthorized shows the permission-needed message and is tappable',
+      (tester) async {
+        await pumpWithState(tester, BluetoothLowEnergyState.unauthorized);
+
+        expect(
+          find.text('Bluetooth permission needed — tap to open Settings'),
+          findsOneWidget,
+        );
+        expect(bannerInkWell(tester).onTap, isNotNull);
+      },
+    );
+
+    testWidgets(
+      'null state (no BLE transport, e.g. desktop/test host) shows '
+      '"unavailable" and is not tappable',
+      (tester) async {
+        await pumpWithState(tester, null);
+
+        expect(find.text('Bluetooth unavailable'), findsOneWidget);
+        expect(bannerInkWell(tester).onTap, isNull);
+      },
+    );
+
+    testWidgets(
+      'unsupported also shows "unavailable" and is not tappable',
+      (tester) async {
+        await pumpWithState(tester, BluetoothLowEnergyState.unsupported);
+
+        expect(find.text('Bluetooth unavailable'), findsOneWidget);
+        expect(bannerInkWell(tester).onTap, isNull);
+      },
+    );
+  });
 }

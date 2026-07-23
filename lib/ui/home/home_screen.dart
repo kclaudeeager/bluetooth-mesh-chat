@@ -1,5 +1,9 @@
+import 'package:bluetooth_low_energy/bluetooth_low_energy.dart'
+    show BluetoothLowEnergyState;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:permission_handler/permission_handler.dart'
+    show openAppSettings;
 
 import '../../app/providers.dart';
 import '../../core/identity/device_id.dart';
@@ -7,6 +11,8 @@ import '../../core/mesh/contact_store.dart' show Contact, ContactStore;
 import '../../data/app_database.dart' hide Contact;
 import '../chat/chat_screen.dart';
 import '../contacts/contact_detail_screen.dart';
+import '../diagnostics/ble_diagnostics_screen.dart';
+import '../share/share_screen.dart';
 import '../widgets/delivery_tick.dart';
 
 /// The app's home screen, shown once identity is loaded and onboarding is
@@ -29,6 +35,32 @@ class HomeScreen extends StatelessWidget {
         key: const Key('home-screen'),
         appBar: AppBar(
           title: Text(displayName),
+          actions: [
+            IconButton(
+              key: const Key('home-webshare-button'),
+              icon: const Icon(Icons.wifi_tethering),
+              tooltip: 'Share to anyone (Wi-Fi + QR)',
+              onPressed: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => const ShareScreen(),
+                  ),
+                );
+              },
+            ),
+            IconButton(
+              key: const Key('home-ble-diagnostics-button'),
+              icon: const Icon(Icons.bluetooth_searching),
+              tooltip: 'Bluetooth diagnostics',
+              onPressed: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => const BleDiagnosticsScreen(),
+                  ),
+                );
+              },
+            ),
+          ],
           bottom: const TabBar(
             tabs: [
               Tab(key: Key('home-tab-chats'), text: 'Chats'),
@@ -36,10 +68,114 @@ class HomeScreen extends StatelessWidget {
             ],
           ),
         ),
-        body: const TabBarView(children: [_ChatsTab(), _NearbyTab()]),
+        body: const Column(
+          children: [
+            _BluetoothStatusBanner(),
+            Expanded(
+              child: TabBarView(children: [_ChatsTab(), _NearbyTab()]),
+            ),
+          ],
+        ),
       ),
     );
   }
+}
+
+/// A small always-visible line reporting the live BLE radio state (see
+/// [bleRadioStateProvider]), so a user who reaches Home but never gets
+/// prompted for the Bluetooth permission (or has it off) has an obvious,
+/// in-app explanation instead of a mesh that silently never finds anyone.
+///
+/// Tapping the `poweredOff`/`unauthorized`/`unavailable` states opens this
+/// app's OS settings page ([openAppSettings]) -- the same escape hatch
+/// onboarding's permission step already uses. The `poweredOn` state itself
+/// isn't tappable (there's nothing to fix).
+class _BluetoothStatusBanner extends ConsumerWidget {
+  const _BluetoothStatusBanner();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final stateAsync = ref.watch(bleRadioStateProvider);
+    final colorScheme = Theme.of(context).colorScheme;
+
+    return stateAsync.when(
+      // No state yet (still resolving the first snapshot) or the provider
+      // itself failed -- neither is worth showing a banner for; the next
+      // emission (or the "unavailable" fallback once resolved) takes over.
+      loading: () => const SizedBox.shrink(),
+      error: (error, stackTrace) => const SizedBox.shrink(),
+      data: (state) {
+        final info = _bannerInfoFor(state);
+        return Material(
+          key: const Key('bluetooth-status-banner'),
+          color: colorScheme.surfaceContainerHighest,
+          child: InkWell(
+            onTap: info.tappable ? openAppSettings : null,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              child: Row(
+                children: [
+                  Icon(info.icon, size: 18, color: colorScheme.onSurfaceVariant),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      info.message,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// The banner's message/icon/tappability for a given [BluetoothLowEnergyState]
+/// snapshot (`null` covers both "not a BLE platform" and "unsupported
+/// hardware" -- both collapse to the same "unavailable" message since
+/// neither is something the user can act on).
+class _BannerInfo {
+  const _BannerInfo({
+    required this.message,
+    required this.tappable,
+    required this.icon,
+  });
+
+  final String message;
+  final bool tappable;
+  final IconData icon;
+}
+
+_BannerInfo _bannerInfoFor(BluetoothLowEnergyState? state) {
+  return switch (state) {
+    BluetoothLowEnergyState.poweredOn => const _BannerInfo(
+      message: 'Bluetooth on — searching for devices',
+      tappable: false,
+      icon: Icons.bluetooth_searching,
+    ),
+    BluetoothLowEnergyState.poweredOff => const _BannerInfo(
+      message: 'Bluetooth off — turn it on in Settings',
+      tappable: true,
+      icon: Icons.bluetooth_disabled,
+    ),
+    BluetoothLowEnergyState.unauthorized => const _BannerInfo(
+      message: 'Bluetooth permission needed — tap to open Settings',
+      tappable: true,
+      icon: Icons.bluetooth_disabled,
+    ),
+    BluetoothLowEnergyState.unsupported ||
+    BluetoothLowEnergyState.unknown ||
+    null => const _BannerInfo(
+      message: 'Bluetooth unavailable',
+      tappable: false,
+      icon: Icons.bluetooth_disabled,
+    ),
+  };
 }
 
 /// The Chats tab: every conversation from [conversationsProvider], each row

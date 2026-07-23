@@ -1,9 +1,16 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
 import 'package:bluetooth_chat/app/providers.dart';
+import 'package:bluetooth_chat/core/file/file_transfer_service.dart';
 import 'package:bluetooth_chat/core/identity/device_id.dart';
 import 'package:bluetooth_chat/core/identity/identity.dart';
 import 'package:bluetooth_chat/core/mesh/contact_store.dart';
 import 'package:bluetooth_chat/core/mesh/mesh_router.dart';
 import 'package:bluetooth_chat/data/app_database.dart' hide Contact;
+import 'package:bluetooth_chat/data/file_repository.dart';
+import 'package:bluetooth_chat/data/file_storage.dart';
 import 'package:bluetooth_chat/data/message_repository.dart';
 import 'package:bluetooth_chat/services/chat_service.dart';
 import 'package:bluetooth_chat/ui/chat/chat_screen.dart';
@@ -14,6 +21,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../support/fake_voice_recorder.dart';
 import 'test_harness.dart';
 
 /// A [ChatService] "spy": overrides only the two send methods to record
@@ -28,6 +36,9 @@ class _SpyChatService extends ChatService {
     required super.router,
     required super.contacts,
     required super.messages,
+    required super.fileTransfer,
+    required super.fileRepository,
+    required super.fileStorage,
   });
 
   DeviceId? lastDmTo;
@@ -35,6 +46,12 @@ class _SpyChatService extends ChatService {
   String? lastNearbyText;
   int sendDmCallCount = 0;
   int sendNearbyCallCount = 0;
+
+  DeviceId? lastFileDmTo;
+  String? lastFileDmName;
+  String? lastFileDmMime;
+  Uint8List? lastFileDmBytes;
+  int sendFileDmCallCount = 0;
 
   @override
   Future<void> sendDm(DeviceId to, String text) async {
@@ -48,6 +65,20 @@ class _SpyChatService extends ChatService {
     sendNearbyCallCount++;
     lastNearbyText = text;
   }
+
+  @override
+  Future<void> sendFileDm({
+    required DeviceId to,
+    required String name,
+    required String mime,
+    required Uint8List bytes,
+  }) async {
+    sendFileDmCallCount++;
+    lastFileDmTo = to;
+    lastFileDmName = name;
+    lastFileDmMime = mime;
+    lastFileDmBytes = bytes;
+  }
 }
 
 Future<_SpyChatService> _buildSpy() async {
@@ -59,11 +90,21 @@ Future<_SpyChatService> _buildSpy() async {
     contacts: contacts,
   );
   final messages = MessageRepository(AppDatabase(NativeDatabase.memory()));
+  final fileTransfer = FileTransferService(
+    identity: identity,
+    router: router,
+    contacts: contacts,
+  );
   return _SpyChatService(
     identity: identity,
     router: router,
     contacts: contacts,
     messages: messages,
+    fileTransfer: fileTransfer,
+    fileRepository: FileRepository(AppDatabase(NativeDatabase.memory())),
+    fileStorage: FileStorage(
+      Directory.systemTemp.createTempSync('chat_screen_test_spy_'),
+    ),
   );
 }
 
@@ -280,5 +321,442 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('chat-empty-state')), findsOneWidget);
+  });
+
+  testWidgets('the attach button is shown in a DM (peerId != null)', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ...testOverrides(),
+          conversationMessagesProvider(
+            conversationId,
+          ).overrideWith((ref) => Stream.value(const <Message>[])),
+          myDeviceIdProvider.overrideWith((ref) async => myId),
+        ],
+        child: MaterialApp(
+          home: ChatScreen(
+            conversationId: conversationId,
+            title: 'Bob',
+            peerId: peerId,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('chat-attach-button')), findsOneWidget);
+  });
+
+  testWidgets(
+      'the attach button is hidden in the Nearby channel (peerId == null) '
+      '-- file send is DM-only', (tester) async {
+    const nearbyId = MessageRepository.nearbyConversationId;
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ...testOverrides(),
+          conversationMessagesProvider(
+            nearbyId,
+          ).overrideWith((ref) => Stream.value(const <Message>[])),
+          myDeviceIdProvider.overrideWith((ref) async => myId),
+        ],
+        child: const MaterialApp(
+          home: ChatScreen(conversationId: nearbyId, title: 'Nearby'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('chat-attach-button')), findsNothing);
+  });
+
+  testWidgets('the camera button is shown in a DM (peerId != null) '
+      '-- P3 Task 6b', (tester) async {
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ...testOverrides(),
+          conversationMessagesProvider(
+            conversationId,
+          ).overrideWith((ref) => Stream.value(const <Message>[])),
+          myDeviceIdProvider.overrideWith((ref) async => myId),
+        ],
+        child: MaterialApp(
+          home: ChatScreen(
+            conversationId: conversationId,
+            title: 'Bob',
+            peerId: peerId,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('chat-camera-button')), findsOneWidget);
+  });
+
+  testWidgets(
+      'the camera button is hidden in the Nearby channel (peerId == null) '
+      '-- camera capture is DM-only, P3 Task 6b', (tester) async {
+    const nearbyId = MessageRepository.nearbyConversationId;
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ...testOverrides(),
+          conversationMessagesProvider(
+            nearbyId,
+          ).overrideWith((ref) => Stream.value(const <Message>[])),
+          myDeviceIdProvider.overrideWith((ref) async => myId),
+        ],
+        child: const MaterialApp(
+          home: ChatScreen(conversationId: nearbyId, title: 'Nearby'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('chat-camera-button')), findsNothing);
+  });
+
+  testWidgets(
+      "a kind:'file' message renders a FileCard (keyed by message id) "
+      'instead of a text MessageBubble', (tester) async {
+    final fileMessage = Message(
+      id: 'm-file',
+      conversationId: conversationId,
+      senderId: 'a1a1a1a1a1a1a1a1',
+      kind: 'file',
+      body: 'photo.jpg',
+      fileId: 'deadbeef',
+      status: 'sent',
+      createdAt: 2000,
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ...testOverrides(),
+          conversationMessagesProvider(
+            conversationId,
+          ).overrideWith((ref) => Stream.value([fileMessage])),
+          myDeviceIdProvider.overrideWith((ref) async => myId),
+          fileTransferProgressProvider(
+            'deadbeef',
+          ).overrideWith((ref) => Stream.value(null)),
+        ],
+        child: MaterialApp(
+          home: ChatScreen(
+            conversationId: conversationId,
+            title: 'Bob',
+            peerId: peerId,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byKey(const Key('file-card-m-file')), findsOneWidget);
+    expect(find.byKey(const Key('message-bubble-m-file')), findsNothing);
+  });
+
+  group('voice notes: mic recording UI', () {
+    testWidgets('the mic button is shown in a DM (peerId != null)', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationMessagesProvider(
+              conversationId,
+            ).overrideWith((ref) => Stream.value(const <Message>[])),
+            myDeviceIdProvider.overrideWith((ref) async => myId),
+          ],
+          child: MaterialApp(
+            home: ChatScreen(
+              conversationId: conversationId,
+              title: 'Bob',
+              peerId: peerId,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('chat-mic-button')), findsOneWidget);
+    });
+
+    testWidgets(
+        'the mic button is hidden in the Nearby channel (peerId == null) '
+        '-- voice notes are DM-only', (tester) async {
+      const nearbyId = MessageRepository.nearbyConversationId;
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationMessagesProvider(
+              nearbyId,
+            ).overrideWith((ref) => Stream.value(const <Message>[])),
+            myDeviceIdProvider.overrideWith((ref) async => myId),
+          ],
+          child: const MaterialApp(
+            home: ChatScreen(conversationId: nearbyId, title: 'Nearby'),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('chat-mic-button')), findsNothing);
+    });
+
+    testWidgets(
+        'tapping mic enters the recording state (timer + stop/cancel '
+        'visible, normal input row hidden)', (tester) async {
+      final fakeRecorder = FakeVoiceRecorder();
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationMessagesProvider(
+              conversationId,
+            ).overrideWith((ref) => Stream.value(const <Message>[])),
+            myDeviceIdProvider.overrideWith((ref) async => myId),
+            voiceRecorderProvider.overrideWithValue(fakeRecorder),
+          ],
+          child: MaterialApp(
+            home: ChatScreen(
+              conversationId: conversationId,
+              title: 'Bob',
+              peerId: peerId,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Not pumpAndSettle: once recording starts, a periodic 1-second Timer
+      // keeps scheduling frames forever (to tick the elapsed label), so
+      // pumpAndSettle would never converge. A couple of plain pumps are
+      // enough to flush the async hasPermission()/start() chain.
+      await tester.tap(find.byKey(const Key('chat-mic-button')));
+      await tester.pump();
+      await tester.pump();
+
+      expect(fakeRecorder.hasPermissionCallCount, 1);
+      expect(fakeRecorder.startCallCount, 1);
+      expect(find.byKey(const Key('chat-recording-timer')), findsOneWidget);
+      expect(
+        find.byKey(const Key('chat-recording-stop-button')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('chat-recording-cancel-button')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('chat-input-field')), findsNothing);
+      expect(find.byKey(const Key('chat-mic-button')), findsNothing);
+
+      // Cancel the recording before teardown so the periodic 1-second elapsed
+      // Timer is stopped explicitly here, not left to widget disposal — keeps
+      // this test from leaving any live timer around teardown.
+      await tester.tap(find.byKey(const Key('chat-recording-cancel-button')));
+      await tester.pump();
+      await tester.pump();
+
+      await settleDriftWatchTeardown(tester);
+    });
+
+    testWidgets(
+        'stop sends the recorded file via sendFileDm with an audio/* mime, '
+        'then returns to the normal input row', (tester) async {
+      final recordedBytes = Uint8List.fromList([9, 8, 7, 6, 5, 4, 3, 2, 1]);
+      final fakeRecorder = FakeVoiceRecorder(stopBytes: recordedBytes);
+      final spy = await _buildSpy();
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationMessagesProvider(
+              conversationId,
+            ).overrideWith((ref) => Stream.value(const <Message>[])),
+            myDeviceIdProvider.overrideWith((ref) async => myId),
+            voiceRecorderProvider.overrideWithValue(fakeRecorder),
+            chatServiceProvider.overrideWith((ref) async => spy),
+          ],
+          child: MaterialApp(
+            home: ChatScreen(
+              conversationId: conversationId,
+              title: 'Bob',
+              peerId: peerId,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('chat-mic-button')));
+      await tester.pump();
+      await tester.pump();
+
+      // stop() returns the recorded bytes directly (the fake recorder does
+      // no disk I/O; the real one reads its own file behind the interface --
+      // see VoiceRecorder's doc), so a plain pump settles the whole
+      // stop->sendFileDm chain in the fake-async zone.
+      await tester.tap(find.byKey(const Key('chat-recording-stop-button')));
+      await tester.pump();
+      await tester.pump();
+
+      expect(fakeRecorder.stopCallCount, 1);
+      expect(spy.sendFileDmCallCount, 1);
+      expect(spy.lastFileDmTo, peerId);
+      expect(spy.lastFileDmMime, startsWith('audio/'));
+      expect(spy.lastFileDmBytes, equals(recordedBytes));
+      expect(find.byKey(const Key('chat-input-field')), findsOneWidget);
+      expect(find.byKey(const Key('chat-recording-timer')), findsNothing);
+
+      await settleDriftWatchTeardown(tester);
+    });
+
+    testWidgets(
+        'cancel discards the recording and returns to the normal input row '
+        'without sending', (tester) async {
+      final fakeRecorder = FakeVoiceRecorder();
+      final spy = await _buildSpy();
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationMessagesProvider(
+              conversationId,
+            ).overrideWith((ref) => Stream.value(const <Message>[])),
+            myDeviceIdProvider.overrideWith((ref) async => myId),
+            voiceRecorderProvider.overrideWithValue(fakeRecorder),
+            chatServiceProvider.overrideWith((ref) async => spy),
+          ],
+          child: MaterialApp(
+            home: ChatScreen(
+              conversationId: conversationId,
+              title: 'Bob',
+              peerId: peerId,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('chat-mic-button')));
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('chat-recording-cancel-button')));
+      await tester.pump();
+      await tester.pump();
+
+      expect(fakeRecorder.cancelCallCount, 1);
+      expect(fakeRecorder.stopCallCount, 0);
+      expect(spy.sendFileDmCallCount, 0);
+      expect(find.byKey(const Key('chat-input-field')), findsOneWidget);
+      expect(find.byKey(const Key('chat-recording-timer')), findsNothing);
+
+      await settleDriftWatchTeardown(tester);
+    });
+
+    testWidgets(
+        'disposing the screen while actively recording (no explicit stop/'
+        'cancel) still cancels the recorder -- Finding 1: the mic must not '
+        'keep recording after the user navigates away', (tester) async {
+      final fakeRecorder = FakeVoiceRecorder();
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationMessagesProvider(
+              conversationId,
+            ).overrideWith((ref) => Stream.value(const <Message>[])),
+            myDeviceIdProvider.overrideWith((ref) async => myId),
+            voiceRecorderProvider.overrideWithValue(fakeRecorder),
+          ],
+          child: MaterialApp(
+            home: ChatScreen(
+              conversationId: conversationId,
+              title: 'Bob',
+              peerId: peerId,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('chat-mic-button')));
+      await tester.pump();
+      await tester.pump();
+      expect(fakeRecorder.startCallCount, 1);
+
+      // Navigate away without tapping stop/cancel: replace the whole tree,
+      // which disposes _ChatInputRowState while `_recording` is still true.
+      await tester.pumpWidget(const SizedBox());
+
+      expect(fakeRecorder.cancelCallCount, 1);
+      expect(fakeRecorder.stopCallCount, 0);
+    });
+
+    testWidgets(
+        'disposing the screen while VoiceRecorder.start() is still in '
+        'flight cancels the recorder once start() resolves -- Finding 2: '
+        'the async-start race must not leave a started recorder running',
+        (tester) async {
+      final startGate = Completer<void>();
+      final fakeRecorder = FakeVoiceRecorder()..startDelay = startGate.future;
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationMessagesProvider(
+              conversationId,
+            ).overrideWith((ref) => Stream.value(const <Message>[])),
+            myDeviceIdProvider.overrideWith((ref) async => myId),
+            voiceRecorderProvider.overrideWithValue(fakeRecorder),
+          ],
+          child: MaterialApp(
+            home: ChatScreen(
+              conversationId: conversationId,
+              title: 'Bob',
+              peerId: peerId,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('chat-mic-button')));
+      // One pump flushes hasPermission()'s microtask and reaches start(),
+      // which then suspends on startGate -- start() has been called, but
+      // `_recording` is never set true (dispose's own `if (_recording)`
+      // catch-all can't help here; the fix inside _startRecording must).
+      await tester.pump();
+      expect(fakeRecorder.startCallCount, 1);
+      expect(fakeRecorder.cancelCallCount, 0);
+
+      // Dispose the screen while start() is still pending.
+      await tester.pumpWidget(const SizedBox());
+
+      // Now let start() resolve -- the widget is already disposed at this
+      // point, so the resumed _startRecording must tear the recorder down.
+      startGate.complete();
+      await tester.pump();
+      await tester.pump();
+
+      expect(fakeRecorder.cancelCallCount, 1);
+    });
   });
 }

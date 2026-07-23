@@ -29,12 +29,16 @@ library;
 
 import 'dart:async';
 import 'dart:developer' as developer;
-import 'dart:io' show Platform;
+import 'dart:io' show Directory, Platform;
 import 'dart:typed_data';
 
+import 'package:bluetooth_low_energy/bluetooth_low_energy.dart'
+    show BluetoothLowEnergyState;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:path_provider/path_provider.dart';
 
+import '../core/file/file_transfer_service.dart';
 import '../core/identity/device_id.dart';
 import '../core/identity/identity.dart';
 import '../core/mesh/contact_store.dart';
@@ -44,11 +48,18 @@ import '../core/transport/transport.dart';
 import '../data/app_database.dart' hide Contact;
 import '../data/drift_contact_store.dart';
 import '../data/drift_forward_queue.dart';
+import '../data/file_repository.dart';
+import '../data/file_storage.dart';
 import '../data/message_repository.dart';
 import '../services/chat_service.dart';
 import '../services/identity_store.dart';
 import '../services/permissions.dart';
+import '../services/voice_player.dart';
+import '../services/voice_recorder.dart';
+import '../transport/ble/ble_log.dart';
 import '../transport/ble/ble_transport.dart';
+import '../web_share/network_address.dart';
+import '../web_share/web_share_service.dart';
 import 'null_transport.dart';
 
 /// Disables Riverpod's built-in automatic retry-with-backoff for every
@@ -81,6 +92,23 @@ final appDatabaseProvider = Provider<AppDatabase>((ref) {
   ref.onDispose(db.close);
   return db;
 });
+
+/// The base directory received files are saved under (via [FileStorage]),
+/// resolved through `path_provider`'s app-documents directory.
+///
+/// This is the ONLY place `path_provider` is called anywhere in the
+/// composition root -- deliberately factored into its own overridable
+/// provider (rather than calling `getApplicationDocumentsDirectory()`
+/// inline inside [chatSystemProvider]) so tests can swap in a temp
+/// directory (`Directory.systemTemp.createTempSync(...)`) instead, the same
+/// way [appDatabaseProvider] is overridden with an in-memory database. See
+/// `test/ui/test_harness.dart`'s `testOverrides()` -- every widget test
+/// overrides this, or it would hit the real plugin, which isn't available
+/// under `flutter test`'s host platform.
+final fileStorageDirectoryProvider = FutureProvider<Directory>(
+  (ref) async => getApplicationDocumentsDirectory(),
+  retry: _noRetry,
+);
 
 /// Platform secure storage (Keystore on Android, Keychain on iOS) backing
 /// [identityStoreProvider]. Tests override this with `FakeSecureStorage`.
@@ -165,6 +193,109 @@ final transportProvider = Provider<Transport>((ref) {
   return NullTransport();
 });
 
+/// Live BLE radio state (permission + power), for the Home screen's
+/// Bluetooth status banner.
+///
+/// This is deliberately a thin passthrough of [BleTransport.state]/
+/// [BleTransport.stateChanged] -- it reflects the *radio's* live state
+/// (updates immediately if the user flips Bluetooth off/on, or grants/denies
+/// the permission, while the app is running), which is a different signal
+/// from [bluetoothAvailableProvider] (a one-shot snapshot of whether
+/// `BleTransport.start()` came up at composition time, taken once and never
+/// updated afterwards). The status banner wants the former: an always-live
+/// indication, not a boot-time snapshot.
+///
+/// Yields `null` when [transportProvider] isn't a [BleTransport] at all
+/// (desktop/web, and the `flutter test` host platform where
+/// [transportProvider] always resolves to [NullTransport]) -- there is no
+/// radio to report on, and the UI treats `null` the same as "unavailable".
+final bleRadioStateProvider = StreamProvider<BluetoothLowEnergyState?>((
+  ref,
+) async* {
+  final transport = ref.watch(transportProvider);
+  if (transport is! BleTransport) {
+    yield null;
+    return;
+  }
+  yield transport.state;
+  yield* transport.stateChanged;
+}, retry: _noRetry);
+
+/// The [BleLogSink] backing the on-screen "Bluetooth diagnostics" screen
+/// (`lib/ui/diagnostics/ble_diagnostics_screen.dart`).
+///
+/// Defaults to the process-wide [BleLogSink.instance] -- the same sink
+/// [BleTransport]'s `_log` helper writes every diagnostic line to -- so the
+/// real app's diagnostics screen shows the real transport's trace. Widget
+/// tests override this with a fresh, pre-seeded `BleLogSink()` instance so
+/// they never depend on (or leak state into/out of) the process-wide
+/// singleton.
+final bleLogSinkProvider = Provider<BleLogSink>((ref) => BleLogSink.instance);
+
+/// The injectable voice-recording engine (see `lib/services/voice_recorder
+/// .dart`) backing the mic recording UI in `_ChatInputRow`
+/// (chat_screen.dart).
+///
+/// The real app uses [RecordVoiceRecorder] (backed by the `record` plugin).
+/// Widget tests override this with a fake so recording UI tests never touch
+/// the real plugin, which isn't available under `flutter test`'s host
+/// platform.
+final voiceRecorderProvider = Provider<VoiceRecorder>((ref) {
+  return RecordVoiceRecorder();
+});
+
+/// The injectable voice-playback engine (see `lib/services/voice_player
+/// .dart`) backing `VoiceMessageBubble`. A single shared instance -- only
+/// one voice note plays at a time (see [VoicePlayer.currentPath]'s doc).
+///
+/// The real app uses [JustAudioVoicePlayer] (backed by the `just_audio`
+/// plugin). Widget tests override this with a fake so playback UI tests
+/// never touch the real plugin, which isn't available under `flutter
+/// test`'s host platform.
+final voicePlayerProvider = Provider<VoicePlayer>((ref) {
+  final player = JustAudioVoicePlayer();
+  ref.onDispose(() => unawaited(player.dispose()));
+  return player;
+});
+
+/// The injectable LAN/hotspot IPv4 address detector (see `lib/web_share/
+/// network_address.dart`) backing the "Share to anyone" (Wi-Fi + QR) flow.
+///
+/// The real app uses [NetworkInfoPlusAddressProvider] (backed by the
+/// `network_info_plus` plugin). Widget/unit tests override this with
+/// `FakeNetworkAddressProvider` so those tests never touch the real plugin,
+/// which isn't available under `flutter test`'s host platform.
+final networkAddressProvider = Provider<NetworkAddressProvider>((ref) {
+  return NetworkInfoPlusAddressProvider();
+});
+
+/// The [WebShareService] backing the "Share to anyone" (Wi-Fi + QR) flow: a
+/// temporary, token-scoped HTTP file server (see `lib/web_share/
+/// web_share_service.dart`) that lets an app-less device on the same
+/// network download shared files via a browser.
+///
+/// A single shared instance -- only one share session runs at a time (there
+/// is at most one session per [WebShareService], per that class's doc). On
+/// dispose (e.g. a test's `container.dispose()`, or this provider being
+/// invalidated), the running server -- if any -- is stopped so its socket
+/// isn't leaked past the provider's lifetime.
+final webShareServiceProvider = Provider<WebShareService>((ref) {
+  final service = WebShareService();
+  ref.onDispose(() => unawaited(service.stop()));
+  return service;
+});
+
+/// Reactive view of [bleLogSinkProvider]'s current log lines: yields the
+/// sink's current snapshot immediately, then re-yields the full snapshot
+/// every time a line is appended or the buffer is cleared (see
+/// [BleLogSink.changes]). The diagnostics screen watches this to render a
+/// live-updating list without polling.
+final bleLogProvider = StreamProvider<List<String>>((ref) async* {
+  final sink = ref.watch(bleLogSinkProvider);
+  yield sink.lines;
+  yield* sink.changes;
+}, retry: _noRetry);
+
 /// Holds every object [chatSystemProvider] constructs, once fully wired and
 /// started. UI code (Phase 2b) reads from this (directly, or via the
 /// per-field convenience providers below) rather than reaching into
@@ -176,6 +307,8 @@ class ChatSystem {
   final ForwardQueue forwardQueue;
   final MessageRepository messageRepository;
   final ChatService chatService;
+  final FileRepository fileRepository;
+  final FileTransferService fileTransfer;
 
   /// Whether the underlying transport's `start()` actually came up (Phase
   /// 2b Task 6). `true` for [NullTransport] (a no-op `start()` that never
@@ -197,6 +330,8 @@ class ChatSystem {
     required this.forwardQueue,
     required this.messageRepository,
     required this.chatService,
+    required this.fileRepository,
+    required this.fileTransfer,
     required this.transportAvailable,
   });
 }
@@ -326,14 +461,32 @@ class _ResilientTransport implements Transport {
 ///    class's doc — can't abort composition), and the now-hydrated stores,
 ///    and `await router.start()`.
 /// 4. construct [MessageRepository] over the same database.
-/// 5. construct [ChatService] and `await chatService.start()` (subscribes
-///    to `router.delivered`).
+/// 5. construct [FileRepository] over the same database, resolve
+///    [fileStorageDirectoryProvider] and build a [FileStorage] over it, then
+///    construct [FileTransferService] and `await fileTransfer.start()`
+///    (also subscribes to `router.delivered`/`router.peerConnected` — both
+///    broadcast streams, so this coexists with [ChatService]'s own
+///    subscription without stepping on it). Every [FileTransferService]
+///    progress/state update is persisted via [FileRepository.upsert];
+///    `onFileReceived` additionally writes the file's bytes to disk via
+///    [FileStorage.save], records the resulting path with
+///    [FileRepository.setLocalPath], then (T5) appends a `kind:'file'`
+///    incoming chat message via [MessageRepository.appendIncoming] so the
+///    file appears in the sender's DM. [FileTransferService] is constructed
+///    (and started) BEFORE [ChatService] because [ChatService] now takes it
+///    as a constructor dependency (`sendFileDm`).
+/// 6. construct [ChatService] (injecting the [FileTransferService],
+///    [FileRepository], and [FileStorage] from step 5 -- the latter two so
+///    `sendFileDm` can persist the sender's own outgoing media, see that
+///    method's doc) and `await chatService.start()` (subscribes to
+///    `router.delivered`).
 ///
-/// On dispose, best-effort stops the chat service and router (fire-and-
-/// forget: `Ref.onDispose` callbacks are synchronous, so the `Future`s
-/// returned by `stop()` are not awaited here — this matches the
-/// composition root's job of teardown-on-best-effort, e.g. on hot restart
-/// or a test's `container.dispose()`, not a durability guarantee).
+/// On dispose, best-effort stops the chat service, file-transfer service,
+/// and router (fire-and-forget: `Ref.onDispose` callbacks are synchronous,
+/// so the `Future`s returned by `stop()` are not awaited here — this
+/// matches the composition root's job of teardown-on-best-effort, e.g. on
+/// hot restart or a test's `container.dispose()`, not a durability
+/// guarantee).
 final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
   final identity = await ref.watch(identityProvider.future);
   final db = ref.watch(appDatabaseProvider);
@@ -359,16 +512,78 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
   await router.start();
 
   final messageRepository = MessageRepository(db);
+
+  final fileRepository = FileRepository(db);
+  final fileStorageDir = await ref.watch(fileStorageDirectoryProvider.future);
+  final fileStorage = FileStorage(fileStorageDir);
+  final fileTransfer = FileTransferService(
+    identity: identity,
+    router: router,
+    contacts: contactStore,
+    onFileReceived: (rf) {
+      // Sync callback (see FileTransferService.onFileReceived) — kick off
+      // the async disk write + localPath persistence without blocking it.
+      // The `events` stream (subscribed just below) has already persisted
+      // this transfer's row as `complete`; this only adds the path, then
+      // (T5) creates the incoming `kind:'file'` chat message so the file
+      // shows up in the DM with its sender. `TransferProgress` carries no
+      // sender id, so the conversation can only be resolved here, at
+      // completion, once `rf.from` is known — incoming LIVE progress (a
+      // card that updates mid-transfer on the receiving side) is therefore
+      // deferred; see `.superpowers/sdd/task-p3-t5-report.md`.
+      unawaited(() async {
+        try {
+          final path = await fileStorage.save(rf);
+          final hexId = FileRepository.hexOf(rf.fileId);
+          await fileRepository.setLocalPath(hexId, path);
+          final convo = await messageRepository.ensureDm(rf.from);
+          await messageRepository.appendIncoming(
+            messageId: hexId,
+            conversationId: convo.id,
+            senderId: rf.from.hex,
+            kind: 'file',
+            body: rf.name,
+            fileId: hexId,
+            createdAt: DateTime.now().millisecondsSinceEpoch,
+          );
+        } catch (e, st) {
+          // Disk/DB failure here (e.g. SQLITE_BUSY) must not become an
+          // uncaught async error — log it, mirroring ChatService/
+          // FileTransferService's _onDelivered handlers, so a failed persist
+          // is a recoverable, visible event rather than a silent drop.
+          developer.log(
+            'onFileReceived: failed to persist received file: $e',
+            name: 'providers',
+            error: e,
+            stackTrace: st,
+          );
+        }
+      }());
+    },
+  );
+  // Persist every progress/state update. Capture the subscription so it can
+  // be cancelled on dispose — matching ChatService's own subscription
+  // management (chat_service.dart) rather than leaving a listener dangling on
+  // the broadcast controller.
+  final fileEventsSub =
+      fileTransfer.events.listen((p) => unawaited(fileRepository.upsert(p)));
+  await fileTransfer.start();
+
   final chatService = ChatService(
     identity: identity,
     router: router,
     contacts: contactStore,
     messages: messageRepository,
+    fileTransfer: fileTransfer,
+    fileRepository: fileRepository,
+    fileStorage: fileStorage,
   );
   await chatService.start();
 
   ref.onDispose(() {
+    unawaited(fileEventsSub.cancel());
     unawaited(chatService.stop());
+    unawaited(fileTransfer.stop());
     unawaited(router.stop());
   });
 
@@ -379,6 +594,8 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
     forwardQueue: forwardQueue,
     messageRepository: messageRepository,
     chatService: chatService,
+    fileRepository: fileRepository,
+    fileTransfer: fileTransfer,
     transportAvailable: transport.isAvailable,
   );
 }, retry: _noRetry);
@@ -440,6 +657,35 @@ final chatServiceProvider = FutureProvider<ChatService>(
   (ref) async => (await ref.watch(chatSystemProvider.future)).chatService,
   retry: _noRetry,
 );
+
+/// Convenience projection of [chatSystemProvider] for UI code that only
+/// needs the file-transfer service (e.g. to call `sendFile`/`cancelTransfer`
+/// or watch its `events`).
+final fileTransferServiceProvider = FutureProvider<FileTransferService>(
+  (ref) async => (await ref.watch(chatSystemProvider.future)).fileTransfer,
+  retry: _noRetry,
+);
+
+/// Convenience projection of [chatSystemProvider] for UI code that only
+/// needs the file repository.
+final fileRepositoryProvider = FutureProvider<FileRepository>(
+  (ref) async => (await ref.watch(chatSystemProvider.future)).fileRepository,
+  retry: _noRetry,
+);
+
+/// Reactive per-file progress/state view (for a file card in a chat
+/// bubble), keyed by the same hex file id [FileRepository.hexOf] produces
+/// (and [FileRepository.upsert]/`setLocalPath` key rows by). Waits for
+/// [chatSystemProvider] to finish composing before subscribing, then mirrors
+/// [FileRepository.watchById] -- `null` until a row for [id] exists (no
+/// transfer started/received yet), then the latest persisted [FileRow] on
+/// every change (including once `localPath` is set after a receive
+/// completes).
+final fileTransferProgressProvider =
+    StreamProvider.family<FileRow?, String>((ref, id) async* {
+  final repo = await ref.watch(fileRepositoryProvider.future);
+  yield* repo.watchById(id);
+}, retry: _noRetry);
 
 /// Convenience projection of [chatSystemProvider] for UI code that wants to
 /// show a non-fatal "Bluetooth unavailable — turn it on to connect"

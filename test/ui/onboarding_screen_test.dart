@@ -183,12 +183,61 @@ void main() {
       expect(find.byKey(const Key('onboarding-finish-button')), findsNothing);
       expect(find.byKey(const Key('home-screen')), findsNothing);
 
-      // Retry is still offered alongside Open Settings (useful on Android,
-      // and for the very first iOS prompt).
+      // A Continue action is offered so the user is never trapped even when
+      // permanently denied (the app tolerates Bluetooth-off; iOS re-prompts
+      // via the transport when Home starts it).
       expect(
-        find.byKey(const Key('onboarding-retry-permission-button')),
+        find.byKey(const Key('onboarding-continue-anyway-button')),
         findsOneWidget,
       );
+    },
+  );
+
+  testWidgets(
+    'Continue proceeds to HomeScreen even when Bluetooth permission is not '
+    'granted — the app tolerates Bluetooth being off, and on iOS the real '
+    'system prompt is triggered later when the transport starts',
+    (tester) async {
+      final blePermissions = FakeBlePermissions(
+        requestResult: BlePermissionStatus.denied,
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: testOverrides(blePermissions: blePermissions),
+          child: const App(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('onboarding-name-field')),
+        'Dave',
+      );
+      await tester.tap(
+        find.byKey(const Key('onboarding-continue-name-button')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const Key('onboarding-request-permission-button')),
+      );
+      await tester.pumpAndSettle();
+
+      // Denied — but a Continue action is offered and reaches Home so the
+      // user is never trapped at the gate (the iOS-hang fix).
+      expect(
+        find.byKey(const Key('onboarding-continue-anyway-button')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const Key('onboarding-continue-anyway-button')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('home-screen')), findsOneWidget);
+      expect(find.text('Dave'), findsOneWidget);
+
+      await settleDriftWatchTeardown(tester);
     },
   );
 }

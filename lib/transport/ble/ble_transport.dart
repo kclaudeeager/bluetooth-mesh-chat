@@ -1,11 +1,29 @@
 import 'dart:async';
+import 'dart:developer' as developer;
 import 'dart:typed_data';
 
 import 'package:bluetooth_low_energy/bluetooth_low_energy.dart';
 
+import '../../core/protocol/fragmenter.dart' show LinkFramer;
+import '../../core/protocol/packet.dart' show PacketType;
 import '../../core/transport/transport.dart';
 import 'ble_constants.dart';
+import 'ble_log.dart';
 import 'ble_peer.dart';
+
+/// Log name every diagnostic call in this file uses (`developer.log(...,
+/// name: _logName)`, via the [BleTransport._log] helper), so the user can
+/// filter Xcode's console (Window -> Devices and Simulators -> Open
+/// Console) or Console.app for "BLE" and capture exactly (and only) this
+/// transport's activity.
+///
+/// In practice `developer.log` output does not surface at all when the app
+/// is launched from Xcode (it only shows up for `flutter run`/`flutter
+/// attach`), so [BleTransport._log] ALSO appends every line to
+/// [BleLogSink.instance], which backs the on-screen "Bluetooth diagnostics"
+/// screen (`lib/ui/diagnostics/ble_diagnostics_screen.dart`) -- the
+/// reliable way to read this transport's trace directly on-device.
+const String _logName = 'BLE';
 
 /// A [Transport] implemented over the `bluetooth_low_energy` plugin,
 /// operating in BOTH the central and peripheral BLE roles at once.
@@ -102,10 +120,61 @@ import 'ble_peer.dart';
 /// run against real hardware. See `.superpowers/sdd/task-2-report.md` for
 /// the full device-test checklist. The parts that don't touch the radio —
 /// [BleConstants], [BlePeer] — are unit-tested; this class is not.
+///
+/// ## Gating on `poweredOn` (iOS: "Bluetooth never granted" fix)
+/// On iOS, `CBCentralManager`/`CBPeripheralManager` both start in the
+/// [BluetoothLowEnergyState.unknown] state and only reach
+/// [BluetoothLowEnergyState.poweredOn] once CoreBluetooth has resolved
+/// authorization — and the *first* real scan/advertise call is what
+/// actually triggers the system permission prompt. [start] therefore waits
+/// (via [_waitForPoweredOn], subscribing to each manager's `stateChanged`)
+/// for BOTH [_central] and [_peripheral] to reach `poweredOn` before
+/// calling [_registerGattService]/`startAdvertising`/`startDiscovery`.
+/// Calling those before `poweredOn` is exactly the bug this fixes: on iOS
+/// they silently no-op (or throw) pre-authorization, the permission prompt
+/// never fires, discovery never starts, and the transport hangs until
+/// `_ResilientTransport`'s 8s timeout gives up — which looks identical to
+/// "Bluetooth never granted, nothing scans" on the device. A terminal
+/// negative state reached either up front or via `stateChanged`
+/// ([BluetoothLowEnergyState.unauthorized], `.poweredOff`, `.unsupported`)
+/// makes [start] fail fast (throw) instead of hanging, so
+/// `_ResilientTransport` can mark the transport unavailable promptly rather
+/// than waiting out the full timeout.
+///
+/// ## Diagnostics
+/// Every meaningful step and state transition is logged via [_log], which
+/// both calls `developer.log(..., name: 'BLE')` (see [_logName] — filter
+/// Xcode's device console, or Console.app, for "BLE" to get a readable
+/// trace of what the radio is doing on a real device) AND appends the same
+/// line to [BleLogSink.instance] so it is visible on the in-app Bluetooth
+/// diagnostics screen even when `developer.log` output itself is not
+/// observable (e.g. launching from Xcode). [state]/[stateChanged] expose
+/// the central manager's live [BluetoothLowEnergyState] for the UI to show
+/// a status banner without duplicating this logging.
 class BleTransport implements Transport {
   BleTransport({CentralManager? centralManager, PeripheralManager? peripheralManager})
     : _central = centralManager ?? CentralManager(),
-      _peripheral = peripheralManager ?? PeripheralManager();
+      _peripheral = peripheralManager ?? PeripheralManager() {
+    _log(
+      '[init] CentralManager created (state=${_central.state}); '
+      'PeripheralManager created (state=${_peripheral.state})',
+    );
+  }
+
+  /// Logs [message] via `developer.log(..., name: _logName)` AND appends
+  /// the identical line to [BleLogSink.instance] (see that class's doc, and
+  /// this class's "Diagnostics" section) -- the single place every other
+  /// method in this class logs through, so the two sinks can never fall out
+  /// of sync with each other.
+  void _log(String message, {Object? error, StackTrace? stackTrace}) {
+    developer.log(
+      message,
+      name: _logName,
+      error: error,
+      stackTrace: stackTrace,
+    );
+    BleLogSink.instance.add(message);
+  }
 
   /// Fallback ATT payload size (bytes) used by [mtuFor] until a real value
   /// has been queried from the plugin for that peer. 20 is the maximum
@@ -138,6 +207,28 @@ class BleTransport implements Transport {
 
   bool _started = false;
 
+  /// The central manager's current [BluetoothLowEnergyState] (permission +
+  /// radio power). This is a plain synchronous read of the plugin's cached
+  /// value — it does not itself trigger a permission prompt.
+  ///
+  /// Read via the central manager specifically (rather than a merge of
+  /// both managers) because it's the simpler, single source of truth the
+  /// UI needs to answer "is Bluetooth usable at all right now" — see
+  /// [stateChanged] for the reactive stream this getter's snapshot is
+  /// consistent with, and [_waitForPoweredOn] for why [start] additionally
+  /// checks the peripheral manager's own state before advertising.
+  BluetoothLowEnergyState get state => _central.state;
+
+  /// Emits every change to the central manager's [state] (e.g. `unknown` ->
+  /// `poweredOn`, or `poweredOn` -> `poweredOff` if the user turns
+  /// Bluetooth off while the app is running). Intended for the UI's
+  /// Bluetooth status banner (see `lib/app/providers.dart`'s
+  /// `bleRadioStateProvider`) rather than for internal use — [start] uses
+  /// [_waitForPoweredOn] directly instead, since that also needs to inspect
+  /// terminal failure states and cancel its subscription once resolved.
+  Stream<BluetoothLowEnergyState> get stateChanged =>
+      _central.stateChanged.map((args) => args.state);
+
   @override
   Stream<PeerEvent> get peerEvents => _peerEventsController.stream;
 
@@ -152,71 +243,328 @@ class BleTransport implements Transport {
 
   @override
   Future<void> send(PeerId peer, Uint8List frame) async {
-    final peripheral = _centralPeers[peer];
-    if (peripheral != null) {
-      final txCharacteristic = _centralTxCharacteristics[peer];
-      if (txCharacteristic == null) {
-        // Should not happen: both maps are always written together.
-        throw StateError('BleTransport: no TX characteristic cached for $peer');
+    try {
+      _logIfAnnounce(peer, frame, 'sent to');
+      final peripheral = _centralPeers[peer];
+      if (peripheral != null) {
+        final txCharacteristic = _centralTxCharacteristics[peer];
+        if (txCharacteristic == null) {
+          // Should not happen: both maps are always written together.
+          throw StateError('BleTransport: no TX characteristic cached for $peer');
+        }
+        await _central.writeCharacteristic(
+          peripheral,
+          txCharacteristic,
+          value: frame,
+          type: GATTCharacteristicWriteType.withResponse,
+        );
+        return;
       }
-      await _central.writeCharacteristic(
-        peripheral,
-        txCharacteristic,
-        value: frame,
-        type: GATTCharacteristicWriteType.withResponse,
-      );
-      return;
-    }
 
-    final central = _peripheralPeers[peer];
-    if (central != null) {
-      final rxCharacteristic = _ownRxCharacteristic;
-      if (rxCharacteristic == null) {
-        throw StateError('BleTransport: not started (no RX characteristic)');
+      final central = _peripheralPeers[peer];
+      if (central != null) {
+        final rxCharacteristic = _ownRxCharacteristic;
+        if (rxCharacteristic == null) {
+          throw StateError('BleTransport: not started (no RX characteristic)');
+        }
+        await _peripheral.notifyCharacteristic(
+          central,
+          rxCharacteristic,
+          value: frame,
+        );
+        return;
       }
-      await _peripheral.notifyCharacteristic(
-        central,
-        rxCharacteristic,
-        value: frame,
-      );
-      return;
-    }
 
-    throw StateError('BleTransport: $peer is not connected');
+      throw StateError('BleTransport: $peer is not connected');
+    } catch (e, st) {
+      _log(
+        '[send] failed to send ${frame.length} bytes to $peer: $e',
+        error: e,
+        stackTrace: st,
+      );
+      rethrow;
+    }
+  }
+
+  /// The minimum MTU `LinkFramer.frame` can frame with (it needs room for
+  /// its fragment header; see `LinkFramer.frame`, which throws below 32).
+  /// Any peer whose reported/negotiated write length is below this — most
+  /// commonly the 20-byte pre-negotiation ATT floor — would otherwise crash
+  /// the router's `announce`/`_sendTo` with an UNHANDLED `ArgumentError`
+  /// (framing runs in the router, upstream of this transport's send
+  /// try/catch, so it isn't caught there). Clamping up trades that guaranteed
+  /// crash for at worst a single recoverable write failure (caught + logged
+  /// in [send]) on the vanishingly rare link that genuinely tops out at 20;
+  /// between two modern iOS/Android devices the negotiated value is ~185–512,
+  /// so the clamp is never actually hit once [_refreshCentralMtu]/
+  /// [_refreshPeripheralMtu] have run (which now happens BEFORE the peer is
+  /// reported connected).
+  static const int _minFramableMtu = 32;
+
+  @override
+  int mtuFor(PeerId peer) {
+    final mtu = _mtuByPeer[peer] ?? _defaultMtu;
+    return mtu < _minFramableMtu ? _minFramableMtu : mtu;
   }
 
   @override
-  int mtuFor(PeerId peer) => _mtuByPeer[peer] ?? _defaultMtu;
-
-  @override
   Future<void> start() async {
-    if (_started) return;
+    _log('[start] entered');
+    // Logged once up front so a device log trace can confirm both roles
+    // (this device's advertise/GATT-server side, and whatever it scans
+    // for on the central side) agree on the same UUIDs — a mismatch here
+    // (e.g. a stale build on one device) would explain "both radios
+    // authorized, neither finds the other" just as well as a poweredOn
+    // gating bug would.
+    _log(
+      '[start] service uuid=${BleConstants.serviceUuidString} '
+      'tx(write)=${BleConstants.txCharacteristicUuidString} '
+      'rx(notify)=${BleConstants.rxCharacteristicUuidString}',
+    );
+    if (_started) {
+      _log('[start] already started; no-op');
+      return;
+    }
     _started = true;
 
-    _subscriptions.addAll([
-      _central.discovered.listen(_onDiscovered),
-      _central.connectionStateChanged.listen(_onCentralConnectionStateChanged),
-      _central.characteristicNotified.listen(_onCharacteristicNotified),
-      _peripheral.connectionStateChanged.listen(
-        _onPeripheralConnectionStateChanged,
-      ),
-      _peripheral.characteristicWriteRequested.listen(
-        _onCharacteristicWriteRequested,
-      ),
-      _peripheral.characteristicNotifyStateChanged.listen(
-        _onNotifyStateChanged,
-      ),
-    ]);
+    // Everything from subscription registration through the poweredOn gate
+    // runs inside this try so that a throw ANYWHERE in startup lands a
+    // visible `[start] aborting` line on the in-app diagnostics panel
+    // (with the exception + stack). Registering the manager event
+    // subscriptions used to sit OUTSIDE the try: if any stream getter or
+    // `.listen` threw there, start() failed silently — the device log
+    // dead-ended right after the UUID line with no clue why. The
+    // fine-grained `[start] ...` markers below pinpoint exactly which step
+    // stalls on the next device capture.
+    try {
+      _log('[start] registering event subscriptions');
+      _subscriptions.add(_central.discovered.listen(_onDiscovered));
+      _subscriptions.add(
+        _central.connectionStateChanged.listen(
+          _onCentralConnectionStateChanged,
+        ),
+      );
+      _subscriptions.add(
+        _central.characteristicNotified.listen(_onCharacteristicNotified),
+      );
+      _subscriptions.add(
+        _peripheral.characteristicWriteRequested.listen(
+          _onCharacteristicWriteRequested,
+        ),
+      );
+      _subscriptions.add(
+        _peripheral.characteristicNotifyStateChanged.listen(
+          _onNotifyStateChanged,
+        ),
+      );
+      // PeripheralManager.connectionStateChanged is UNIMPLEMENTED on Darwin
+      // (iOS/macOS): the plugin throws UnsupportedError the moment this
+      // stream is accessed (bluetooth_low_energy_darwin
+      // peripheral_manager_impl.dart — CBPeripheralManager exposes no
+      // per-central connection state). This single unguarded access WAS the
+      // "authorized on both devices but neither ever discovers" bug: it threw
+      // during startup and aborted start() before any advertise/scan, so iOS
+      // never actually ran the transport. On iOS the peripheral learns a
+      // central connected/disconnected from characteristicNotifyStateChanged
+      // (didSubscribe/didUnsubscribe — fired on ungraceful disconnect too,
+      // handled in _onNotifyStateChanged), so skipping this stream there
+      // loses nothing. Guard it per-stream so an unsupported platform
+      // degrades gracefully instead of taking down all of start(); Android,
+      // where the stream IS supported, still gets the extra disconnect
+      // signal.
+      try {
+        _subscriptions.add(
+          _peripheral.connectionStateChanged.listen(
+            _onPeripheralConnectionStateChanged,
+          ),
+        );
+        _log('[start] peripheral.connectionStateChanged subscribed');
+      } on UnsupportedError catch (e) {
+        _log(
+          '[start] peripheral.connectionStateChanged unsupported on this '
+          'platform ($e) — relying on notify subscribe/unsubscribe for '
+          'peripheral-side peer connect/disconnect',
+        );
+      }
+      _log('[start] event subscriptions registered');
 
-    await _registerGattService();
-    await _peripheral.startAdvertising(
-      Advertisement(serviceUUIDs: [BleConstants.serviceUuid]),
+      // Wait for BOTH managers to reach poweredOn before scan/advertise (see
+      // class doc, "Gating on poweredOn"). CRITICAL: do NOT hard-abort when
+      // this is slow. The plugin creates the CBManagers lazily and they sit at
+      // `unknown` until iOS resolves Bluetooth AUTHORIZATION — on a fresh
+      // install that only happens once the user answers the permission prompt,
+      // which can be well after launch. A hard timeout here previously aborted
+      // the WHOLE transport at 12s, leaving it permanently dead even after the
+      // user granted Bluetooth (the "device not in range" bug). Now we keep
+      // waiting: `_waitForPoweredOn` still throws promptly for the genuinely
+      // terminal states (poweredOff / unauthorized / unsupported), which DO
+      // abort in the catch below; only `unknown` keeps waiting. The outer
+      // `_ResilientTransport` timeout still lets the app reach Home meanwhile,
+      // and once poweredOn arrives the scan/advertise below runs — the link
+      // comes up with no app restart needed.
+      _log('[start] entering poweredOn wait');
+      final poweredOn = Future.wait([
+        _waitForPoweredOn(_central, 'central'),
+        _waitForPoweredOn(_peripheral, 'peripheral'),
+      ]);
+      // Diagnostic ONLY: log if poweredOn is slow, via a SEPARATE derived
+      // future so a swallowed timeout here can never abort the real wait.
+      unawaited(
+        poweredOn.timeout(const Duration(seconds: 12)).then(
+          (_) {},
+          onError: (Object e) {
+            if (e is TimeoutException) {
+              _log(
+                '[start] still waiting for poweredOn after 12s '
+                '(central=${_central.state} peripheral=${_peripheral.state}) — '
+                'Bluetooth may be off or its permission not yet granted; the '
+                'transport will start automatically once it is authorized/on',
+              );
+            }
+            // Terminal-state errors are logged + handled by `await poweredOn`.
+          },
+        ),
+      );
+      await poweredOn;
+    } catch (e, st) {
+      _log(
+        '[start] aborting: startup failed before scan/advertise: $e',
+        error: e,
+        stackTrace: st,
+      );
+      _started = false;
+      for (final subscription in _subscriptions) {
+        await subscription.cancel();
+      }
+      _subscriptions.clear();
+      rethrow;
+    }
+
+    // stop() may have run while we were waiting for poweredOn (the wait is now
+    // unbounded for the `unknown` case). If so, don't bring the radio up.
+    if (!_started) {
+      _log('[start] stopped during poweredOn wait; skipping scan/advertise');
+      return;
+    }
+
+    _log(
+      '[start] both managers poweredOn; registering GATT service',
     );
-    await _central.startDiscovery(serviceUUIDs: [BleConstants.serviceUuid]);
+
+    try {
+      await _registerGattService();
+      _log(
+        '[start] GATT service added (uuid=${BleConstants.serviceUuidString})',
+      );
+      await _peripheral.startAdvertising(
+        Advertisement(serviceUUIDs: [BleConstants.serviceUuid]),
+      );
+      _log(
+        '[start] advertising started, advertising service uuid='
+        '${BleConstants.serviceUuidString}',
+      );
+      await _central.startDiscovery(serviceUUIDs: [BleConstants.serviceUuid]);
+      _log(
+        '[start] scan (discovery) started, filtering for service uuid='
+        '${BleConstants.serviceUuidString}',
+      );
+    } catch (e, st) {
+      _log(
+        '[start] error bringing up GATT service/advertising/discovery: $e',
+        error: e,
+        stackTrace: st,
+      );
+      rethrow;
+    }
+  }
+
+  /// Waits for [manager] (either [_central] or [_peripheral], both
+  /// implement [BluetoothLowEnergyManager]) to reach
+  /// [BluetoothLowEnergyState.poweredOn], logging every state and
+  /// transition under [tag] so a device log trace shows exactly which
+  /// manager is stuck and in what state.
+  ///
+  /// Returns normally once `poweredOn` is observed (as the manager's
+  /// current [state][BluetoothLowEnergyManager.state] or via its
+  /// [BluetoothLowEnergyManager.stateChanged] stream). Throws immediately
+  /// — does NOT hang — for any state that cannot resolve to `poweredOn` on
+  /// its own: [BluetoothLowEnergyState.unauthorized] (permission denied),
+  /// [BluetoothLowEnergyState.poweredOff] (Bluetooth turned off), and
+  /// [BluetoothLowEnergyState.unsupported] (no BLE hardware). Only
+  /// [BluetoothLowEnergyState.unknown] is treated as "keep waiting" — that
+  /// is CoreBluetooth's transient startup state before it has determined
+  /// authorization/power.
+  ///
+  /// [start] wraps calls to this in a try/catch and does not retry — by
+  /// design (see `_ResilientTransport`'s doc in `lib/app/providers.dart`),
+  /// so a `poweredOff`/`unauthorized` failure here surfaces promptly as
+  /// "transport unavailable" rather than silently hanging for the full 8s
+  /// composition-root timeout.
+  Future<void> _waitForPoweredOn(
+    BluetoothLowEnergyManager manager,
+    String tag,
+  ) async {
+    final initial = manager.state;
+    _log('[$tag] initial state=$initial');
+    if (initial == BluetoothLowEnergyState.poweredOn) {
+      _log('[$tag] already poweredOn');
+      return;
+    }
+    _throwIfTerminal(tag, initial);
+
+    _log('[$tag] waiting for poweredOn...');
+    final completer = Completer<void>();
+    late final StreamSubscription<BluetoothLowEnergyStateChangedEventArgs> sub;
+    sub = manager.stateChanged.listen((args) {
+      _log('[$tag] stateChanged -> ${args.state}');
+      if (args.state == BluetoothLowEnergyState.poweredOn) {
+        if (!completer.isCompleted) completer.complete();
+        return;
+      }
+      try {
+        _throwIfTerminal(tag, args.state);
+      } catch (e) {
+        if (!completer.isCompleted) completer.completeError(e);
+      }
+    });
+    try {
+      await completer.future;
+    } finally {
+      await sub.cancel();
+    }
+  }
+
+  /// Throws a descriptive [StateError] (and logs it) if [state] is a
+  /// terminal, non-recoverable-by-waiting state; otherwise returns
+  /// normally (covers [BluetoothLowEnergyState.unknown] — keep waiting —
+  /// and [BluetoothLowEnergyState.poweredOn] — already resolved by the
+  /// caller before this is reached).
+  void _throwIfTerminal(String tag, BluetoothLowEnergyState state) {
+    switch (state) {
+      case BluetoothLowEnergyState.unauthorized:
+        _log(
+          '[$tag] unauthorized — Bluetooth permission denied',
+        );
+        throw StateError('$tag: Bluetooth unauthorized (permission denied)');
+      case BluetoothLowEnergyState.poweredOff:
+        _log(
+          '[$tag] poweredOff — Bluetooth is turned off',
+        );
+        throw StateError('$tag: Bluetooth is powered off');
+      case BluetoothLowEnergyState.unsupported:
+        _log(
+          '[$tag] unsupported — no BLE hardware on this device',
+        );
+        throw StateError('$tag: Bluetooth unsupported on this device');
+      case BluetoothLowEnergyState.unknown:
+      case BluetoothLowEnergyState.poweredOn:
+        return;
+    }
   }
 
   @override
   Future<void> stop() async {
+    _log('[stop] entered');
     _started = false;
 
     for (final subscription in _subscriptions) {
@@ -240,6 +588,7 @@ class BleTransport implements Transport {
 
     await _peerEventsController.close();
     await _inboundController.close();
+    _log('[stop] complete');
   }
 
   /// Runs [action], swallowing errors. Used during [stop] so that a plugin
@@ -289,7 +638,13 @@ class BleTransport implements Transport {
   ) {
     if (args.characteristic.uuid == BleConstants.txCharacteristicUuid) {
       final peerId = BlePeer.idOf(args.central);
-      _inboundController.add(InboundFrame(peerId, args.request.value));
+      final value = args.request.value;
+      _log(
+        '[rx] inbound frame received from $peerId (${value.length} bytes, '
+        'peripheral role)',
+      );
+      _logIfAnnounce(peerId, value, 'observed from');
+      _inboundController.add(InboundFrame(peerId, value));
     }
     // Always respond: a no-op for writes-without-response (the plugin
     // checks GATTWriteRequest.responseNeeded internally), required for
@@ -297,16 +652,27 @@ class BleTransport implements Transport {
     unawaited(_peripheral.respondWriteRequest(args.request));
   }
 
-  void _onNotifyStateChanged(
+  Future<void> _onNotifyStateChanged(
     GATTCharacteristicNotifyStateChangedEventArgs args,
-  ) {
+  ) async {
     if (args.characteristic.uuid != BleConstants.rxCharacteristicUuid) return;
     final peerId = BlePeer.idOf(args.central);
     if (args.state) {
+      _log(
+        '[peripheral] central $peerId subscribed to our RX characteristic',
+      );
       _peripheralPeers[peerId] = args.central;
-      unawaited(_refreshPeripheralMtu(args.central, peerId));
+      // Cache the negotiated notify length BEFORE reporting connected (see the
+      // matching comment in _setUpCentralLink): the router announces on the
+      // connect event and frames with mtuFor(peer), so the real MTU must be
+      // cached first or the announce frames with the tiny default.
+      await _refreshPeripheralMtu(args.central, peerId);
       _peerEventsController.add(PeerEvent(peerId, connected: true));
     } else if (_peripheralPeers.remove(peerId) != null) {
+      _log(
+        '[peripheral] central $peerId unsubscribed from our RX '
+        'characteristic',
+      );
       _peerEventsController.add(PeerEvent(peerId, connected: false));
     }
   }
@@ -320,16 +686,24 @@ class BleTransport implements Transport {
     // added, so there's nothing to report.
     final peerId = BlePeer.idOf(args.central);
     if (_peripheralPeers.remove(peerId) != null) {
+      _log(
+        '[peripheral] central $peerId disconnected',
+      );
       _peerEventsController.add(PeerEvent(peerId, connected: false));
     }
   }
 
   Future<void> _refreshPeripheralMtu(Central central, PeerId peerId) async {
     try {
-      final length = await _peripheral.getMaximumNotifyLength(central);
+      // Bounded for the same reason as [_refreshCentralMtu]: this is awaited
+      // before the peripheral-side peer is reported connected, so a stalled
+      // notify-length query must not block the link from coming up.
+      final length = await _peripheral
+          .getMaximumNotifyLength(central)
+          .timeout(const Duration(seconds: 3));
       _mtuByPeer[peerId] = length;
     } catch (_) {
-      // Leave the cached/default value in place.
+      // Timed out or failed — leave the cached/default value in place.
     }
   }
 
@@ -339,6 +713,42 @@ class BleTransport implements Transport {
 
   void _onDiscovered(DiscoveredEventArgs args) {
     final peerId = BlePeer.idOf(args.peripheral);
+    // Detailed on purpose: with permission now granted on both real
+    // devices, "authorized but never finds the other side" is a discovery
+    // problem, and this line is the one piece of evidence that tells us
+    // whether the OTHER device's advertisement (service UUID, in
+    // particular) is even reaching this one over the air. Logged for EVERY
+    // discovered peripheral, before any filtering below -- even though
+    // [_central.startDiscovery] was itself called with an OS-level
+    // `serviceUUIDs` filter (see [start]), so in the normal case only
+    // matching peripherals should ever reach this callback at all. Logging
+    // it explicitly here removes that assumption: if a peer's advertised
+    // `serviceUUIDs` ever shows up NOT containing our service (e.g. a
+    // platform quirk that ignores the filter, or a stale build advertising
+    // a different UUID), this line -- and the match/skip line right after
+    // it -- is what will reveal it.
+    final serviceUuids = args.advertisement.serviceUUIDs;
+    final matchesOurService = serviceUuids.contains(BleConstants.serviceUuid);
+    _log(
+      '[central] peripheral discovered: $peerId rssi=${args.rssi} '
+      'name=${args.advertisement.name} '
+      'serviceUUIDs=$serviceUuids',
+    );
+    // NOTE: purely observational -- does NOT gate the connect attempt
+    // below. [_central.startDiscovery] was already called with an OS-level
+    // `serviceUUIDs` filter (see [start]), so this app-level check should
+    // always agree with "matched" for anything reaching this callback; it
+    // is logged (not enforced) so a device trace can prove that agreement
+    // holds rather than assuming it.
+    _log(
+      matchesOurService
+          ? '[central] $peerId serviceUUIDs MATCHED our filter '
+                '(${BleConstants.serviceUuidString}); considering for connect'
+          : '[central] $peerId serviceUUIDs did NOT match our filter '
+                '(${BleConstants.serviceUuidString}) despite the OS-level '
+                'scan filter -- unexpected; investigate the platform '
+                'advertisement/filter behavior',
+    );
     if (_centralPeers.containsKey(peerId) ||
         _centralConnecting.contains(peerId)) {
       return;
@@ -347,6 +757,10 @@ class BleTransport implements Transport {
       // Already linked to this peer with us as the peripheral; skip the
       // reverse-direction connection attempt (see class doc, "dual-role
       // race").
+      _log(
+        '[central] $peerId already linked in peripheral role; skipping '
+        'reverse connect',
+      );
       return;
     }
     _centralConnecting.add(peerId);
@@ -355,10 +769,16 @@ class BleTransport implements Transport {
 
   Future<void> _connect(Peripheral peripheral, PeerId peerId) async {
     try {
+      _log('[central] GATT connect attempt: $peerId');
       await _central.connect(peripheral);
       // Completion (or failure) of the actual link is reported
       // asynchronously via connectionStateChanged, handled below.
-    } catch (_) {
+    } catch (e, st) {
+      _log(
+        '[central] GATT connect attempt failed for $peerId: $e',
+        error: e,
+        stackTrace: st,
+      );
       _centralConnecting.remove(peerId);
     }
   }
@@ -368,11 +788,17 @@ class BleTransport implements Transport {
   ) {
     final peerId = BlePeer.idOf(args.peripheral);
     if (args.state == ConnectionState.connected) {
+      _log(
+        '[central] connectionStateChanged -> connected: $peerId',
+      );
       if (_centralPeers.containsKey(peerId)) return; // already fully linked
       unawaited(_setUpCentralLink(args.peripheral, peerId));
       return;
     }
     // Disconnected.
+    _log(
+      '[central] connectionStateChanged -> disconnected: $peerId',
+    );
     _centralConnecting.remove(peerId);
     _centralTxCharacteristics.remove(peerId);
     _mtuByPeer.remove(peerId);
@@ -388,7 +814,14 @@ class BleTransport implements Transport {
   /// rather than left half set-up.
   Future<void> _setUpCentralLink(Peripheral peripheral, PeerId peerId) async {
     try {
+      _log(
+        '[central] discovering GATT services on $peerId',
+      );
       final services = await _central.discoverGATT(peripheral);
+      _log(
+        '[central] $peerId advertised ${services.length} service(s): '
+        '${services.map((s) => s.uuid).toList()}',
+      );
       final service = services.firstWhere(
         (s) => s.uuid == BleConstants.serviceUuid,
         orElse: () => throw StateError('peer has no mesh chat service'),
@@ -401,24 +834,45 @@ class BleTransport implements Transport {
         (c) => c.uuid == BleConstants.rxCharacteristicUuid,
         orElse: () => throw StateError('peer service missing RX characteristic'),
       );
+      _log(
+        '[central] $peerId mesh chat service+TX+RX characteristics found; '
+        'subscribing to RX',
+      );
       await _central.setCharacteristicNotifyState(
         peripheral,
         rxCharacteristic,
         state: true,
+      );
+      _log(
+        '[central] subscribed to $peerId RX characteristic',
       );
 
       if (!_centralConnecting.contains(peerId)) {
         // A disconnect arrived (and cleared _centralConnecting) while this
         // GATT setup was still in flight; abandon rather than reporting a
         // peer that already went away.
+        _log(
+          '[central] $peerId disconnected mid-setup; abandoning link',
+        );
         return;
       }
       _centralTxCharacteristics[peerId] = txCharacteristic;
       _centralPeers[peerId] = peripheral;
       _centralConnecting.remove(peerId);
-      unawaited(_refreshCentralMtu(peripheral, peerId));
+      // Cache the negotiated write length BEFORE reporting the peer connected
+      // (below): the router announces the instant it sees the connect event
+      // and frames that announce with mtuFor(peer). If the real MTU isn't
+      // cached yet, mtuFor falls back to the tiny default and the announce
+      // would frame with an unusable size. Awaiting here closes that race.
+      await _refreshCentralMtu(peripheral, peerId);
+      _log('[central] connected (link ready): $peerId');
       _peerEventsController.add(PeerEvent(peerId, connected: true));
-    } catch (_) {
+    } catch (e, st) {
+      _log(
+        '[central] GATT setup failed for $peerId: $e',
+        error: e,
+        stackTrace: st,
+      );
       _centralConnecting.remove(peerId);
       await _guarded(() => _central.disconnect(peripheral));
     }
@@ -426,13 +880,22 @@ class BleTransport implements Transport {
 
   Future<void> _refreshCentralMtu(Peripheral peripheral, PeerId peerId) async {
     try {
-      final length = await _central.getMaximumWriteLength(
-        peripheral,
-        type: GATTCharacteristicWriteType.withResponse,
-      );
+      // Bounded: [_setUpCentralLink] awaits this BEFORE reporting the peer
+      // connected, so a plugin MTU query that stalls would otherwise block
+      // the connect event indefinitely — the mesh would never learn the peer
+      // and every message to it fails as "not in range". The timeout caps
+      // that at 3s; on timeout we keep the default MTU (mtuFor clamps it to a
+      // framable ≥32), so the link still comes up and just uses a safe small
+      // frame size until a later refresh caches the real value.
+      final length = await _central
+          .getMaximumWriteLength(
+            peripheral,
+            type: GATTCharacteristicWriteType.withResponse,
+          )
+          .timeout(const Duration(seconds: 3));
       _mtuByPeer[peerId] = length;
     } catch (_) {
-      // Leave the cached/default value in place.
+      // Timed out or failed — leave the cached/default value in place.
     }
   }
 
@@ -440,6 +903,31 @@ class BleTransport implements Transport {
     if (args.characteristic.uuid != BleConstants.rxCharacteristicUuid) return;
     final peerId = BlePeer.idOf(args.peripheral);
     if (!_centralPeers.containsKey(peerId)) return;
+    _log(
+      '[central] inbound frame received from $peerId '
+      '(${args.value.length} bytes, central role)',
+    );
+    _logIfAnnounce(peerId, args.value, 'observed from');
     _inboundController.add(InboundFrame(peerId, args.value));
+  }
+
+  /// Best-effort diagnostic only: peeks at a link-layer [frame] (see
+  /// [LinkFramer]'s doc for the `kind ‖ ...` layout) and logs an "ANNOUNCE
+  /// $verb $peerId" line if it looks like an unfragmented ANNOUNCE packet
+  /// -- called from both the inbound paths (`$verb` = "observed from") and
+  /// [send] (`$verb` = "sent to"), so a device log trace can show the very
+  /// first ANNOUNCE exchanged with a newly-connected peer, confirming the
+  /// mesh-level handshake actually rides on top of a working link.
+  ///
+  /// This can only recognize ANNOUNCE when it fits in a single frame
+  /// ([LinkFramer] fragments — [LinkFramer.kindFragment] — are opaque
+  /// chunks at this layer; recognizing an ANNOUNCE split across fragments
+  /// would require reassembly, which belongs to `MeshRouter`/`Reassembler`,
+  /// not this transport). Never throws and never affects frame delivery.
+  void _logIfAnnounce(PeerId peerId, Uint8List frame, String verb) {
+    if (frame.length < 3) return;
+    if (frame[0] != LinkFramer.kindPacket) return;
+    if (frame[2] != PacketType.announce.wire) return;
+    _log('[protocol] ANNOUNCE $verb $peerId');
   }
 }

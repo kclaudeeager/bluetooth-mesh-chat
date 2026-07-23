@@ -1,8 +1,10 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:bluetooth_chat/core/crypto/crypto_box.dart';
 import 'package:bluetooth_chat/core/crypto/random_bytes.dart';
+import 'package:bluetooth_chat/core/file/file_transfer_service.dart';
 import 'package:bluetooth_chat/core/identity/device_id.dart';
 import 'package:bluetooth_chat/core/identity/identity.dart';
 import 'package:bluetooth_chat/core/mesh/contact_store.dart';
@@ -13,6 +15,8 @@ import 'package:bluetooth_chat/core/protocol/packet.dart';
 import 'package:bluetooth_chat/core/protocol/packet_builder.dart';
 import 'package:bluetooth_chat/core/protocol/packet_codec.dart';
 import 'package:bluetooth_chat/data/app_database.dart';
+import 'package:bluetooth_chat/data/file_repository.dart';
+import 'package:bluetooth_chat/data/file_storage.dart';
 import 'package:bluetooth_chat/data/message_repository.dart';
 import 'package:bluetooth_chat/services/chat_service.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
@@ -32,6 +36,9 @@ class ChatNode {
   final ContactStore contacts;
   final AppDatabase db;
   final MessageRepository messages;
+  final FileTransferService fileTransfer;
+  final FileRepository fileRepository;
+  final FileStorage fileStorage;
   final ChatService chat;
 
   ChatNode._(
@@ -40,6 +47,9 @@ class ChatNode {
     this.contacts,
     this.db,
     this.messages,
+    this.fileTransfer,
+    this.fileRepository,
+    this.fileStorage,
     this.chat,
   );
 
@@ -48,6 +58,8 @@ class ChatNode {
     String name, {
     int Function()? epochClock,
     int Function()? chatClock,
+    Directory? fileDir,
+    FileStorage? fileStorageOverride,
   }) async {
     final identity = await Identity.generate(displayName: name);
     final contacts = InMemoryContactStore();
@@ -60,15 +72,39 @@ class ChatNode {
     await router.start();
     final db = AppDatabase(NativeDatabase.memory());
     final messages = MessageRepository(db);
+    final fileTransfer = FileTransferService(
+      identity: identity,
+      router: router,
+      contacts: contacts,
+    );
+    await fileTransfer.start();
+    final fileRepository = FileRepository(db);
+    final fileStorage = fileStorageOverride ??
+        FileStorage(
+          fileDir ?? Directory.systemTemp.createTempSync('chat_service_test_'),
+        );
     final chat = ChatService(
       identity: identity,
       router: router,
       contacts: contacts,
       messages: messages,
+      fileTransfer: fileTransfer,
+      fileRepository: fileRepository,
+      fileStorage: fileStorage,
       clock: chatClock,
     );
     await chat.start();
-    return ChatNode._(identity, router, contacts, db, messages, chat);
+    return ChatNode._(
+      identity,
+      router,
+      contacts,
+      db,
+      messages,
+      fileTransfer,
+      fileRepository,
+      fileStorage,
+      chat,
+    );
   }
 
   Future<DeviceId> get id => identity.deviceId;
@@ -77,6 +113,23 @@ class ChatNode {
         db.messages,
       )..where((t) => t.conversationId.equals(conversationId)))
           .get();
+}
+
+/// [FileStorage] test double whose [saveBytes] always throws -- simulates a
+/// disk-full/IO error writing the sender's own outgoing-copy replay file
+/// (see `ChatService.sendFileDm`'s Finding 3 fix: this must never strand
+/// the message row at 'sending').
+class _ThrowingFileStorage extends FileStorage {
+  _ThrowingFileStorage() : super(Directory.systemTemp);
+
+  @override
+  Future<String> saveBytes({
+    required String id,
+    required String name,
+    required Uint8List bytes,
+  }) {
+    throw StateError('simulated disk error writing outgoing copy');
+  }
 }
 
 /// True if [needle] appears contiguously anywhere in [haystack] — used to
@@ -413,11 +466,22 @@ void main() {
           contacts: contacts,
         );
         await router.start();
+        final fileTransfer = FileTransferService(
+          identity: bob,
+          router: router,
+          contacts: contacts,
+        );
+        await fileTransfer.start();
         final chat = ChatService(
           identity: bob,
           router: router,
           contacts: contacts,
           messages: bobMessages,
+          fileTransfer: fileTransfer,
+          fileRepository: FileRepository(bobDb),
+          fileStorage: FileStorage(
+            Directory.systemTemp.createTempSync('chat_service_test_bob_'),
+          ),
         );
         await chat.start();
         net.link('RAW', transportName);
@@ -566,4 +630,140 @@ void main() {
       expect(afterRows.single.status, 'received'); // unchanged
     });
   });
+
+  group('ChatService: sendFileDm', () {
+    test(
+        "creates a kind:'file' outgoing message whose id and fileId are the "
+        "transfer's hex file id, and the bytes actually transfer A -> B "
+        "(B's FileTransferService reaches complete)", () async {
+      final net = InMemoryNetwork();
+      final a = await ChatNode.create(net, 'A');
+      final b = await ChatNode.create(net, 'B');
+      net.link('A', 'B');
+      await settle();
+
+      final bId = await b.id;
+      final bytes = Uint8List.fromList(List.generate(500, (i) => i % 256));
+
+      await a.chat.sendFileDm(
+        to: bId,
+        name: 'photo.jpg',
+        mime: 'image/jpeg',
+        bytes: bytes,
+      );
+      await settle(30);
+
+      final convo = await a.messages.ensureDm(bId);
+      final rows = await a.messagesIn(convo.id);
+      expect(rows, hasLength(1));
+      expect(rows.single.kind, 'file');
+      expect(rows.single.fileId, isNotNull);
+      expect(rows.single.fileId, isNotEmpty);
+      // Message id and fileId are the same stable hex value.
+      expect(rows.single.id, rows.single.fileId);
+      expect(rows.single.body, 'photo.jpg');
+      // Status moved off the default 'sending' to 'sent' once the offer was
+      // dispatched (mirrors sendDm) — otherwise the Chats-tab tick would show
+      // a perpetual clock.
+      expect(rows.single.status, 'sent');
+
+      // The transfer itself actually completed on B's side.
+      final fileIdBytes = _hexToBytes(rows.single.fileId!);
+      final bProgress = await _waitForFileComplete(b.fileTransfer, fileIdBytes);
+      expect(bProgress.state, TransferState.complete);
+      expect(bProgress.direction, TransferDirection.incoming);
+
+      // A's own outgoing copy was persisted to disk (foundational fix so a
+      // sender can replay/preview their own sent media) -- the `files` row's
+      // localPath is set and the bytes on disk match what was sent.
+      final aFileRow = await a.fileRepository.byId(rows.single.fileId!);
+      expect(aFileRow, isNotNull);
+      expect(aFileRow!.localPath, isNotNull);
+      final onDisk = await File(aFileRow.localPath!).readAsBytes();
+      expect(onDisk, equals(bytes));
+    });
+
+    test('sendFileDm to a contact whose X25519 key is unknown still creates '
+        'the message row, with the transfer marked failed', () async {
+      final net = InMemoryNetwork();
+      final a = await ChatNode.create(net, 'A');
+      final stranger = await Identity.generate(displayName: 'Stranger');
+      final strangerId = await stranger.deviceId;
+      net.node('TAP');
+      net.link('A', 'TAP');
+      await settle();
+
+      await a.chat.sendFileDm(
+        to: strangerId,
+        name: 'secret.txt',
+        mime: 'text/plain',
+        bytes: Uint8List.fromList([1, 2, 3]),
+      );
+      await settle();
+
+      final convo = await a.messages.ensureDm(strangerId);
+      final rows = await a.messagesIn(convo.id);
+      expect(rows, hasLength(1));
+      expect(rows.single.kind, 'file');
+
+      final fileIdBytes = _hexToBytes(rows.single.fileId!);
+      final progress = a.fileTransfer.progressOf(fileIdBytes);
+      expect(progress, isNotNull);
+      expect(progress!.state, TransferState.failed);
+      // The message row reflects the failure (not stuck at 'sending'),
+      // mirroring sendDm's unknown-key path.
+      expect(rows.single.status, 'failed');
+    });
+
+    test(
+        'a sendFileDm whose local outgoing-copy persistence throws (e.g. a '
+        "disk error writing the sender's own replay copy) still marks the "
+        "message 'sent' -- the row is NOT stranded at 'sending' (Finding 3)",
+        () async {
+      final net = InMemoryNetwork();
+      final a = await ChatNode.create(
+        net,
+        'A',
+        fileStorageOverride: _ThrowingFileStorage(),
+      );
+      final b = await ChatNode.create(net, 'B');
+      net.link('A', 'B');
+      await settle();
+
+      final bId = await b.id;
+      final bytes = Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]);
+
+      await a.chat.sendFileDm(
+        to: bId,
+        name: 'voice.m4a',
+        mime: 'audio/mp4',
+        bytes: bytes,
+      );
+      await settle(30);
+
+      final convo = await a.messages.ensureDm(bId);
+      final rows = await a.messagesIn(convo.id);
+      expect(rows, hasLength(1));
+      // The transfer itself isn't affected by the local-copy failure, so
+      // this reaches 'sent' exactly as the happy-path test above does --
+      // the point is it's NOT left at 'sending'.
+      expect(rows.single.status, 'sent');
+    });
+  });
+}
+
+/// Waits for [fileId]'s transfer on [svc] to reach [TransferState.complete].
+Future<TransferProgress> _waitForFileComplete(
+  FileTransferService svc,
+  Uint8List fileId,
+) {
+  final existing = svc.progressOf(fileId);
+  if (existing != null && existing.state == TransferState.complete) {
+    return Future.value(existing);
+  }
+  return svc.events
+      .firstWhere((p) =>
+          FileRepository.hexOf(p.fileId) == FileRepository.hexOf(fileId) &&
+          p.state == TransferState.complete)
+      .timeout(const Duration(seconds: 5));
 }

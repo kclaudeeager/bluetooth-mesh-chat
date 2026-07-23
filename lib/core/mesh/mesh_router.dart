@@ -33,6 +33,18 @@ class MeshRouter {
   final Map<PeerId, DeviceId> _directPeers = {};
   final Map<PeerId, TokenBucket> _buckets = {};
   final _delivered = StreamController<Packet>.broadcast();
+  // Additive (Phase 3/Task 3): a precise "this DeviceId is now a direct peer"
+  // signal, fired exactly when `_directPeers` learns/reconfirms the mapping
+  // (initial connect AND every reconnect — not just first contact). Nothing
+  // in Phase 1/2 subscribes to it or gates behavior on it; it exists because
+  // `FileTransferService` (which only holds a `MeshRouter`, not the raw
+  // `Transport`) needs a reconnect trigger to resume a stalled transfer, and
+  // `Transport.peerEvents` alone isn't enough — it fires on the raw link
+  // before the ANNOUNCE round-trip resolves *which* DeviceId is on the other
+  // end, and app code (see `lib/app/providers.dart`'s `nearbyStateProvider`)
+  // already works around that gap by re-sampling `directPeers`, which this
+  // stream makes exact instead of best-effort for callers that need it.
+  final _peerConnected = StreamController<DeviceId>.broadcast();
 
   DeviceId? _selfId;
   StreamSubscription<InboundFrame>? _inboundSub;
@@ -63,6 +75,12 @@ class MeshRouter {
   Map<PeerId, DeviceId> get directPeers => Map.unmodifiable(_directPeers);
   ContactStore get contactsView => _contacts;
 
+  /// Fires the [DeviceId] of a direct peer each time this router learns (or
+  /// re-learns, e.g. after a reconnect) that it sits on the other end of a
+  /// live link — i.e. every time `_directPeers` is (re)set in
+  /// [_handleAnnounce], not just on first contact. See the field doc above.
+  Stream<DeviceId> get peerConnected => _peerConnected.stream;
+
   Future<void> start() async {
     _selfId = await identity.deviceId;
     await transport.start();
@@ -82,6 +100,7 @@ class MeshRouter {
     await _peerSub?.cancel();
     await transport.stop();
     await _delivered.close();
+    await _peerConnected.close();
   }
 
   Future<Packet> sendPacket({
@@ -138,10 +157,14 @@ class MeshRouter {
   }
 
   Future<void> _onFrame(InboundFrame f) async {
-    final bucket = _buckets.putIfAbsent(
-        f.from, () => TokenBucket(clock: _clock));
-    if (!bucket.allow()) return;
-
+    // Reassemble BEFORE rate-limiting: a large payload (e.g. a file chunk)
+    // fragments into many link frames, and continuation fragments of a
+    // single in-progress packet must not each cost a token — only a
+    // completed, reassembled packet is charged (one token per logical
+    // packet, whatever it fragmented into). This is what makes fragmented
+    // transfers survive the burst limit; DoS protection against a flood of
+    // fragments that never complete is instead bounded by the Reassembler's
+    // own concurrent-partials / buffered-bytes caps (see fragmenter.dart).
     Uint8List? full;
     try {
       full = _reassembler.accept(f.from, f.bytes);
@@ -149,6 +172,10 @@ class MeshRouter {
       return;
     }
     if (full == null) return;
+
+    final bucket = _buckets.putIfAbsent(
+        f.from, () => TokenBucket(clock: _clock));
+    if (!bucket.allow()) return; // drop the whole reassembled packet
 
     Packet p;
     try {
@@ -197,6 +224,7 @@ class MeshRouter {
     if (p.ttl == maxTtl) {
       // Unrelayed → the announcing device is on the other end of this link.
       _directPeers[from] = p.senderId;
+      _peerConnected.add(p.senderId);
       for (final bytes in _forwardQueue.takeFor(p.senderId)) {
         unawaited(_sendTo(from, bytes));
       }

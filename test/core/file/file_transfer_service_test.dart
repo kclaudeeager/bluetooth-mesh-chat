@@ -1,0 +1,513 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:bluetooth_chat/core/crypto/crypto_box.dart';
+import 'package:bluetooth_chat/core/file/chunker.dart';
+import 'package:bluetooth_chat/core/file/file_transfer_codec.dart';
+import 'package:bluetooth_chat/core/file/file_transfer_service.dart';
+import 'package:bluetooth_chat/core/identity/device_id.dart';
+import 'package:bluetooth_chat/core/identity/identity.dart';
+import 'package:bluetooth_chat/core/mesh/contact_store.dart';
+import 'package:bluetooth_chat/core/mesh/mesh_router.dart';
+import 'package:bluetooth_chat/core/protocol/fragmenter.dart';
+import 'package:bluetooth_chat/core/protocol/packet.dart';
+import 'package:bluetooth_chat/core/protocol/packet_codec.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../../support/in_memory_network.dart';
+import '../../support/test_nodes.dart' show settle;
+
+/// One node for FileTransferService tests: identity + MeshRouter (over
+/// InMemoryNetwork) + a FileTransferService wired to it. Mirrors
+/// `test/services/chat_service_test.dart`'s `ChatNode` pattern.
+class FileNode {
+  final Identity identity;
+  final MeshRouter router;
+  final ContactStore contacts;
+  final FileTransferService fts;
+
+  FileNode._(this.identity, this.router, this.contacts, this.fts);
+
+  static Future<FileNode> create(
+    InMemoryNetwork net,
+    String name, {
+    int chunkSize = 400,
+    int ackEveryChunks = 4,
+    bool Function(FileOffer, DeviceId)? shouldAccept,
+    void Function(ReceivedFile)? onFileReceived,
+  }) async {
+    final identity = await Identity.generate(displayName: name);
+    final contacts = InMemoryContactStore();
+    final router = MeshRouter(
+      identity: identity,
+      transport: net.node(name),
+      contacts: contacts,
+    );
+    await router.start();
+    final fts = FileTransferService(
+      identity: identity,
+      router: router,
+      contacts: contacts,
+      chunkSize: chunkSize,
+      ackEveryChunks: ackEveryChunks,
+      shouldAccept: shouldAccept,
+      onFileReceived: onFileReceived,
+    );
+    await fts.start();
+    return FileNode._(identity, router, contacts, fts);
+  }
+
+  Future<DeviceId> get id => identity.deviceId;
+}
+
+/// A plain relay node: identity + MeshRouter only, no FileTransferService —
+/// stands in for an intermediate hop that forwards packets it can't read.
+class RelayNode {
+  final Identity identity;
+  final MeshRouter router;
+  final ContactStore contacts;
+  RelayNode._(this.identity, this.router, this.contacts);
+
+  static Future<RelayNode> create(InMemoryNetwork net, String name) async {
+    final identity = await Identity.generate(displayName: name);
+    final contacts = InMemoryContactStore();
+    final router = MeshRouter(
+      identity: identity,
+      transport: net.node(name),
+      contacts: contacts,
+    );
+    await router.start();
+    return RelayNode._(identity, router, contacts);
+  }
+
+  Future<DeviceId> get id => identity.deviceId;
+}
+
+/// The same transfer-level AAD `FileTransferService` computes internally
+/// (`fileId ‖ senderId ‖ recipientId`) — replicated here (rather than
+/// exported) so tests that hand-craft protocol traffic (integrity mismatch)
+/// or attempt an out-of-band decrypt (relay-opaque) can reproduce it.
+Uint8List fileAad(Uint8List fileId, DeviceId senderId, DeviceId recipientId) {
+  return (BytesBuilder()
+        ..add(fileId)
+        ..add(senderId.bytes)
+        ..add(recipientId.bytes))
+      .toBytes();
+}
+
+bool _sameBytes(Uint8List a, Uint8List b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+
+bool _isTerminalState(TransferState s) =>
+    s == TransferState.complete ||
+    s == TransferState.failed ||
+    s == TransferState.cancelled;
+
+/// Waits for [fileId]'s transfer on [svc] to reach a terminal state (already
+/// terminal → resolves immediately), driving Dart's event loop forward via
+/// plain `await` rather than guessing a `settle()` round count.
+Future<TransferProgress> waitForTerminal(
+    FileTransferService svc, Uint8List fileId) {
+  final existing = svc.progressOf(fileId);
+  if (existing != null && _isTerminalState(existing.state)) {
+    return Future.value(existing);
+  }
+  return svc.events
+      .firstWhere(
+          (p) => _sameBytes(p.fileId, fileId) && _isTerminalState(p.state))
+      .timeout(const Duration(seconds: 5));
+}
+
+/// True if [needle] appears contiguously anywhere in [haystack] (see
+/// `chat_service_test.dart`'s identical helper).
+bool _containsBytes(Uint8List haystack, List<int> needle) {
+  for (var i = 0; i + needle.length <= haystack.length; i++) {
+    var match = true;
+    for (var j = 0; j < needle.length; j++) {
+      if (haystack[i + j] != needle[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return true;
+  }
+  return false;
+}
+
+Uint8List _bytesOf(int length, {int seed = 0}) =>
+    Uint8List.fromList(List.generate(length, (i) => (i + seed) % 256));
+
+void main() {
+  group('FileTransferService: full transfer', () {
+    test('A.sendFile(B) a multi-KB blob, forced into many chunks, arrives at '
+        'B byte-identical and sha256-verified; A also reaches complete; '
+        'progress reaches 100% on both ends', () async {
+      final net = InMemoryNetwork();
+      final a = await FileNode.create(net, 'A', chunkSize: 150);
+      ReceivedFile? received;
+      final b = await FileNode.create(net, 'B',
+          chunkSize: 150, onFileReceived: (f) => received = f);
+      net.link('A', 'B');
+      await settle();
+
+      final bId = await b.id;
+      final bytes = _bytesOf(3000); // -> ciphertext 3060B -> 21 chunks @150B
+
+      final handle = await a.fts.sendFile(
+        to: bId,
+        name: 'photo.bin',
+        mime: 'application/octet-stream',
+        bytes: bytes,
+      );
+
+      final bDone = await waitForTerminal(b.fts, handle.fileId);
+      final aDone = await waitForTerminal(a.fts, handle.fileId);
+
+      expect(bDone.state, TransferState.complete);
+      expect(aDone.state, TransferState.complete);
+      expect(bDone.bytesTransferred, bDone.totalBytes);
+      expect(aDone.bytesTransferred, aDone.totalBytes);
+      expect(bDone.totalBytes, bytes.length);
+
+      final gotBytes = b.fts.receivedBytes(handle.fileId);
+      expect(gotBytes, isNotNull);
+      expect(gotBytes, equals(bytes));
+      expect(await sha256Of(gotBytes!), equals(await sha256Of(bytes)));
+
+      // onFileReceived callback fired with the same verified bytes.
+      expect(received, isNotNull);
+      expect(received!.bytes, equals(bytes));
+      expect(received!.name, 'photo.bin');
+    });
+  });
+
+  group('FileTransferService: resume after a reconnect', () {
+    test('some chunks land, the link drops (rest are lost), reconnecting '
+        'resumes from the bitmap and completes without re-sending already-'
+        'acked chunks', () async {
+      final net = InMemoryNetwork();
+
+      // chunkSize=80 over 960 bytes of ciphertext (900 plaintext + 60
+      // CryptoBox overhead) -> 12 chunks, deliberately well under
+      // MeshRouter's per-peer inbound TokenBucket burst (40) so the rate
+      // limiter stays completely inert -- the ONLY frames ever dropped are
+      // the ones `net.dropAfter` drops. `ackEveryChunks` is set high so B
+      // only ACKs once (on completion, or once nudged by the reconnect)
+      // rather than repeatedly during the burst -- isolating the
+      // reconnect-triggered resend so it can be counted precisely below.
+      final a = await FileNode.create(net, 'A', chunkSize: 80, ackEveryChunks: 1000);
+      final b = await FileNode.create(net, 'B', chunkSize: 80, ackEveryChunks: 1000);
+
+      final chunkSendLog = <int>[];
+      final tap = net.node('TAP');
+      tap.inbound.listen((f) {
+        final full = Reassembler().accept(f.from, f.bytes);
+        if (full == null) return;
+        try {
+          final decoded = const PacketCodec().decode(full);
+          if (decoded.type == PacketType.fileChunk) {
+            chunkSendLog.add(decodeChunk(decoded.payload).seq);
+          }
+        } on PacketFormatException {
+          // ignore
+        }
+      });
+
+      net.link('A', 'B');
+      net.link('A', 'TAP');
+      await settle();
+
+      final bId = await b.id;
+      final bytes = _bytesOf(900, seed: 7); // -> ciphertext 960B -> 12 chunks
+
+      // Enable the frame-loss primitive on the A->B direction only, right
+      // before sending: allow the FILE_OFFER through plus the first 6
+      // FILE_CHUNK frames, then drop everything else on that link (the
+      // A->TAP direction is untouched, so `chunkSendLog` above still sees
+      // every chunk A actually sends, dropped or not).
+      net.dropAfter('A', 'B', 7);
+
+      final handle = await a.fts.sendFile(
+        to: bId,
+        name: 'resume.bin',
+        mime: 'application/octet-stream',
+        bytes: bytes,
+      );
+
+      // Let the initial burst fully resolve: B ends up with a genuinely
+      // partial transfer (some chunks landed, the rest were dropped) --
+      // deterministic because of `dropAfter`, independent of any real
+      // rate-limiter/wall-clock timing.
+      await settle();
+      final bAfterCut = b.fts.progressOf(handle.fileId)!;
+      expect(bAfterCut.state, isNot(TransferState.complete));
+      expect(bAfterCut.bytesTransferred, greaterThan(0));
+      expect(bAfterCut.bytesTransferred, lessThan(bAfterCut.totalBytes));
+      final sentBeforeReconnect = chunkSendLog.length;
+
+      // The link drops for real -- anything still missing is now truly
+      // unreachable, not just rate-limited/dropped-by-the-test-hook.
+      net.unlink('A', 'B');
+      await settle();
+      expect(b.fts.progressOf(handle.fileId)!.state,
+          isNot(TransferState.complete));
+
+      // Disable the frame loss and reconnect: MeshRouter re-announces both
+      // ways, firing `peerConnected` on both routers, which drives
+      // FileTransferService's resume (sender resends what's missing;
+      // receiver re-sends its ACK, nudging the sender's stale bitmap view).
+      net.clearDrop('A', 'B');
+      net.link('A', 'B');
+
+      final bDone = await waitForTerminal(b.fts, handle.fileId);
+      final aDone = await waitForTerminal(a.fts, handle.fileId);
+
+      expect(bDone.state, TransferState.complete);
+      expect(aDone.state, TransferState.complete);
+      expect(b.fts.receivedBytes(handle.fileId), equals(bytes));
+
+      // Resume, not a from-scratch restart: only the handful of chunks B
+      // never received are sent again after the reconnect -- nowhere near
+      // a full second pass over all 12 seqs.
+      final sentAfterReconnect = chunkSendLog.length - sentBeforeReconnect;
+      expect(sentAfterReconnect, greaterThan(0));
+      expect(sentAfterReconnect, lessThanOrEqualTo(9));
+    });
+  });
+
+  group('FileTransferService: relay-opaque', () {
+    test('A-R-B: the file reaches B, but R only ever sees ciphertext and '
+        'cannot decrypt it even with the full reassembled box', () async {
+      final net = InMemoryNetwork();
+      final a = await FileNode.create(net, 'A', chunkSize: 100);
+      final r = await RelayNode.create(net, 'R');
+      final b = await FileNode.create(net, 'B', chunkSize: 100);
+
+      final tap = net.node('TAP');
+      final tapFrames = <InboundFrame>[];
+      tap.inbound.listen(tapFrames.add);
+
+      net.link('A', 'R');
+      net.link('R', 'B');
+      net.link('R', 'TAP'); // sniff everything R relays
+      await settle();
+
+      final aId = await a.id;
+      final bId = await b.id;
+      final bytes = _bytesOf(1000, seed: 42);
+
+      final handle = await a.fts.sendFile(
+        to: bId,
+        name: 'secret.bin',
+        mime: 'application/octet-stream',
+        bytes: bytes,
+      );
+
+      final bDone = await waitForTerminal(b.fts, handle.fileId);
+      expect(bDone.state, TransferState.complete);
+      expect(b.fts.receivedBytes(handle.fileId), equals(bytes));
+
+      // Collect every FILE_CHUNK for this transfer as relayed through R,
+      // and prove none of them contain the plaintext.
+      final chunksSeen = <int, Uint8List>{};
+      for (final f in tapFrames) {
+        final full = Reassembler().accept(f.from, f.bytes);
+        if (full == null) continue;
+        final decoded = const PacketCodec().decode(full);
+        if (decoded.type != PacketType.fileChunk) continue;
+        final chunk = decodeChunk(decoded.payload);
+        if (!_sameBytes(chunk.fileId, handle.fileId)) continue;
+        chunksSeen[chunk.seq] = chunk.bytes;
+        expect(_containsBytes(chunk.bytes, bytes.sublist(0, 32)), isFalse);
+        expect(_containsBytes(chunk.bytes, bytes.sublist(500, 532)), isFalse);
+      }
+      expect(chunksSeen, isNotEmpty);
+
+      // R cannot reconstruct the plaintext even with every chunk in hand:
+      // reassemble the full sealed box as R saw it on the wire and try to
+      // open it with R's own (wrong) X25519 key.
+      final cipherLen = bytes.length + CryptoBox.minBoxLength;
+      final totalChunks = chunkCountFor(cipherLen, 100);
+      expect(chunksSeen, hasLength(totalChunks));
+      final reconstructed = reassemble(chunksSeen, totalChunks);
+      final aad = fileAad(handle.fileId, aId, bId);
+      await expectLater(
+        CryptoBox().decrypt(
+          myX25519KeyPair: r.identity.x25519KeyPair,
+          box: reconstructed,
+          aad: aad,
+        ),
+        throwsA(isA<Object>()),
+      );
+    });
+  });
+
+  group('FileTransferService: integrity mismatch', () {
+    test('a chunk that does not match the sealed box the sender actually '
+        'encrypted fails the receiver\'s SHA-256 check: marked failed, '
+        'FILE_CANCEL sent, nothing exposed as valid', () async {
+      final net = InMemoryNetwork();
+      final a = await FileNode.create(net, 'A', chunkSize: 100);
+      final b = await FileNode.create(net, 'B', chunkSize: 100);
+      net.link('A', 'B');
+      await settle();
+
+      final aId = await a.id;
+      final bId = await b.id;
+
+      // Hand-craft the protocol traffic (bypassing sendFile) so the
+      // corruption is deterministic and independent of any real transfer
+      // timing: a genuine FILE_OFFER for real plaintext, then every real
+      // chunk EXCEPT one, which is corrupted before signing -- still a
+      // validly-signed packet from a real, known contact (A), just with a
+      // wrong chunk body, simulating a corrupted/buggy chunk in flight.
+      final plaintext = _bytesOf(500, seed: 9);
+      final plainSha = await sha256Of(plaintext);
+      final fileId = newFileId();
+      final aad = fileAad(fileId, aId, bId);
+      final sealed = await CryptoBox().encryptFor(
+        recipientX25519PublicKey: await b.identity.x25519PublicBytes,
+        plaintext: plaintext,
+        aad: aad,
+      );
+      final chunks = splitIntoChunks(sealed, 100);
+
+      await a.router.sendPacket(
+        type: PacketType.fileOffer,
+        recipient: bId,
+        payload: encodeOffer(FileOffer(
+          fileId: fileId,
+          name: 'bad.bin',
+          mime: 'application/octet-stream',
+          size: plaintext.length,
+          sha256: plainSha,
+        )),
+      );
+      await settle();
+
+      for (var seq = 0; seq < chunks.length; seq++) {
+        final bytes = seq == 2
+            ? (Uint8List.fromList(chunks[seq])..[0] = chunks[seq][0] ^ 0xFF)
+            : chunks[seq];
+        await a.router.sendPacket(
+          type: PacketType.fileChunk,
+          recipient: bId,
+          payload: encodeChunk(FileChunk(fileId: fileId, seq: seq, bytes: bytes)),
+        );
+      }
+
+      final bDone = await waitForTerminal(b.fts, fileId);
+      expect(bDone.state, TransferState.failed);
+      expect(b.fts.receivedBytes(fileId), isNull);
+    });
+  });
+
+  group('FileTransferService: cancel', () {
+    test('sender cancels immediately after offering: both ends end '
+        'cancelled, no chunk is ever sent, no bytes delivered', () async {
+      final net = InMemoryNetwork();
+      final a = await FileNode.create(net, 'A', chunkSize: 50);
+      final b = await FileNode.create(net, 'B', chunkSize: 50);
+      net.link('A', 'B');
+      await settle();
+
+      final bId = await b.id;
+      final bytes = _bytesOf(1000, seed: 3);
+
+      final handle = await a.fts.sendFile(
+        to: bId,
+        name: 'x.bin',
+        mime: 'application/octet-stream',
+        bytes: bytes,
+      );
+      // Cancel before yielding at all beyond sendFile's own return: A's
+      // state flips to cancelled before any ACCEPT could ever be acted on.
+      await handle.cancel();
+
+      final bDone = await waitForTerminal(b.fts, handle.fileId);
+      final aDone = await waitForTerminal(a.fts, handle.fileId);
+
+      expect(aDone.state, TransferState.cancelled);
+      expect(bDone.state, TransferState.cancelled);
+      expect(b.fts.receivedBytes(handle.fileId), isNull);
+    });
+
+    test('receiver cancels right after the offer arrives: both ends end '
+        'cancelled, sender never completes a transfer, no bytes delivered',
+        () async {
+      final net = InMemoryNetwork();
+      final a = await FileNode.create(net, 'A', chunkSize: 50);
+      final b = await FileNode.create(net, 'B', chunkSize: 50);
+      net.link('A', 'B');
+      await settle();
+
+      final bId = await b.id;
+      final bytes = _bytesOf(1000, seed: 5);
+
+      // Subscribe before sending so we can't miss B's very first progress
+      // event -- which fires the moment B processes the OFFER, strictly
+      // before B ever sends ACCEPT (so strictly before any chunk exists).
+      final firstOnB = Completer<TransferProgress>();
+      final sub = b.fts.events.listen((p) {
+        if (!firstOnB.isCompleted) firstOnB.complete(p);
+      });
+
+      final handle = await a.fts.sendFile(
+        to: bId,
+        name: 'y.bin',
+        mime: 'application/octet-stream',
+        bytes: bytes,
+      );
+      final first = await firstOnB.future.timeout(const Duration(seconds: 5));
+      await sub.cancel();
+      expect(_sameBytes(first.fileId, handle.fileId), isTrue);
+
+      await b.fts.cancelTransfer(handle.fileId);
+
+      final bDone = await waitForTerminal(b.fts, handle.fileId);
+      final aDone = await waitForTerminal(a.fts, handle.fileId);
+
+      expect(bDone.state, TransferState.cancelled);
+      expect(aDone.state, TransferState.cancelled);
+      expect(b.fts.receivedBytes(handle.fileId), isNull);
+    });
+  });
+
+  group('FileTransferService: unknown recipient key', () {
+    test('sendFile to a contact whose X25519 key is unknown is marked '
+        "'failed' immediately and nothing is sent", () async {
+      final net = InMemoryNetwork();
+      final a = await FileNode.create(net, 'A');
+      final stranger = await Identity.generate(displayName: 'Stranger');
+      final strangerId = await stranger.deviceId;
+
+      final tap = net.node('TAP');
+      final tapFrames = <InboundFrame>[];
+      tap.inbound.listen(tapFrames.add);
+      net.link('A', 'TAP');
+      await settle();
+
+      final handle = await a.fts.sendFile(
+        to: strangerId,
+        name: 'z.bin',
+        mime: 'application/octet-stream',
+        bytes: _bytesOf(100),
+      );
+      await settle();
+
+      expect(a.fts.progressOf(handle.fileId)!.state, TransferState.failed);
+
+      final sawOffer = tapFrames.any((f) {
+        final full = Reassembler().accept('A', f.bytes);
+        if (full == null) return false;
+        return const PacketCodec().decode(full).type == PacketType.fileOffer;
+      });
+      expect(sawOffer, isFalse);
+    });
+  });
+}

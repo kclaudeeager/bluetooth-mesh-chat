@@ -45,10 +45,22 @@ dependencies:
   qr_flutter: ^4.1.0
   mobile_scanner: ^7.4.0
   device_info_plus: ^13.2.0
+  path_provider: ^2.1.5
+  file_picker: ^12.0.0-beta.7
+  share_plus: ^13.0.0
+  record: ^6.2.1
+  just_audio: ^0.10.6
+  image_picker: ^1.2.0
+  shelf: ^1.4.2
+  network_info_plus: ^8.2.1
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
+
+  # Real HTTP client used by test/web_share/web_share_service_test.dart to
+  # hit a real (loopback) WebShareService shelf server end-to-end.
+  http: ^1.6.0
 
   # Needed directly (not just transitively via flutter_riverpod) so test
   # helpers can name the `Override` type (e.g. a `List<Override>` of

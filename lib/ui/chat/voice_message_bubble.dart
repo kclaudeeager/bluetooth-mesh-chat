@@ -1,0 +1,195 @@
+import 'dart:developer' as developer;
+
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../app/providers.dart';
+import '../../data/app_database.dart' hide Contact;
+
+/// Renders one `kind:'file'` chat message whose file is an `audio/*` voice
+/// note -- the playback counterpart of `FileCard` (which renders every
+/// other file type). Dispatched from `chat_screen.dart`'s `_FileMessage`
+/// once the file's mime is known to start with `audio/`.
+///
+/// Watches `fileTransferProgressProvider(message.fileId)`. Both directions
+/// can show a play button now: an incoming voice note's `localPath` is set
+/// once received (as before), and -- per the P3 Task 6 foundational fix --
+/// an OUTGOING voice note's `localPath` is now ALSO set immediately, by
+/// `ChatService.sendFileDm`'s `FileStorage.saveBytes` +
+/// `FileRepository.saveOutgoingCopy` call, so the sender can replay their
+/// own recording too. While no row exists yet, or `localPath` isn't set yet
+/// (in practice only ever transient for an outgoing note -- see
+/// `FileCard`'s class doc for why an incoming file's message doesn't even
+/// exist until its transfer is already complete), this shows a
+/// "receiving..." placeholder instead of a play button.
+class VoiceMessageBubble extends ConsumerWidget {
+  const VoiceMessageBubble({
+    super.key,
+    required this.message,
+    required this.isMine,
+  });
+
+  final Message message;
+  final bool isMine;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final bubbleColor = isMine
+        ? colorScheme.primaryContainer
+        : colorScheme.surfaceContainerHighest;
+    final textColor = isMine
+        ? colorScheme.onPrimaryContainer
+        : colorScheme.onSurface;
+
+    final fileId = message.fileId;
+    final rowAsync = fileId == null
+        ? const AsyncValue<FileRow?>.data(null)
+        : ref.watch(fileTransferProgressProvider(fileId));
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      child: Row(
+        mainAxisAlignment:
+            isMine ? MainAxisAlignment.end : MainAxisAlignment.start,
+        children: [
+          ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: MediaQuery.of(context).size.width * 0.75,
+            ),
+            child: Container(
+              key: Key('voice-message-${message.id}'),
+              padding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 6,
+              ),
+              decoration: BoxDecoration(
+                color: bubbleColor,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: rowAsync.when(
+                loading: () => _receiving(textColor),
+                error: (_, _) => _receiving(textColor),
+                data: (row) {
+                  if (row == null || row.localPath == null) {
+                    return _receiving(textColor);
+                  }
+                  return _Player(
+                    path: row.localPath!,
+                    messageId: message.id,
+                    textColor: textColor,
+                  );
+                },
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _receiving(Color textColor) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SizedBox(
+          width: 16,
+          height: 16,
+          child: CircularProgressIndicator(strokeWidth: 2, color: textColor),
+        ),
+        const SizedBox(width: 10),
+        Text('Receiving voice message…', style: TextStyle(color: textColor)),
+      ],
+    );
+  }
+}
+
+/// The play/pause + elapsed-time row, once [path] (the voice note's
+/// `localPath`) is known -- split out from [VoiceMessageBubble] purely so
+/// [voicePlayerProvider] is only watched once a real path exists.
+class _Player extends ConsumerWidget {
+  const _Player({
+    required this.path,
+    required this.messageId,
+    required this.textColor,
+  });
+
+  final String path;
+  final String messageId;
+  final Color textColor;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final player = ref.watch(voicePlayerProvider);
+
+    return StreamBuilder<bool>(
+      stream: player.playingStream,
+      initialData: false,
+      builder: (context, playingSnap) {
+        final isActive = player.currentPath == path;
+        final isPlaying = isActive && (playingSnap.data ?? false);
+
+        return StreamBuilder<Duration>(
+          stream: player.positionStream,
+          initialData: Duration.zero,
+          builder: (context, posSnap) {
+            final position = isActive
+                ? (posSnap.data ?? Duration.zero)
+                : Duration.zero;
+            final duration = isActive ? player.duration : null;
+
+            return Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  key: Key('voice-play-$messageId'),
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
+                  icon: Icon(
+                    isPlaying
+                        ? Icons.pause_circle_filled
+                        : Icons.play_circle_fill,
+                    color: textColor,
+                    size: 32,
+                  ),
+                  onPressed: () async {
+                    try {
+                      if (isPlaying) {
+                        await player.pause();
+                      } else {
+                        await player.play(path);
+                      }
+                    } catch (e, st) {
+                      // e.g. the underlying file at `path` is gone -- don't
+                      // let an uncaught async exception escape this handler
+                      // (just_audio throws if the file can't be opened).
+                      developer.log(
+                        'VoiceMessageBubble: play/pause failed: $e',
+                        name: 'VoiceMessageBubble',
+                        error: e,
+                        stackTrace: st,
+                      );
+                    }
+                  },
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  _formatDuration(duration ?? position),
+                  style: TextStyle(color: textColor, fontSize: 12),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+}
+
+/// Formats [d] as a bare `m:ss` label (e.g. `0:07`), same shape as the
+/// recording-elapsed label in chat_screen.dart's `_ChatInputRow`.
+String _formatDuration(Duration d) {
+  final minutes = d.inMinutes;
+  final seconds = d.inSeconds % 60;
+  return '$minutes:${seconds.toString().padLeft(2, '0')}';
+}
