@@ -87,8 +87,6 @@ import 'file_transfer_codec.dart';
 /// on [chunkSize] (a shared protocol constant in production; tests
 /// construct every node with the same override).
 ///
-/// ## Resume
-///
 /// ## Resource caps / buffer release
 ///
 /// `offer.size` (and the derived `totalChunks`/bitmap size) is
@@ -368,6 +366,15 @@ class FileTransferService {
     try {
       offer = decodeOffer(p.payload);
     } on PacketFormatException {
+      return;
+    } on ArgumentError {
+      // A malformed OFFER — e.g. a `size` field with the top bit set, which
+      // decodeOffer's getUint64 reinterprets as a negative int and which
+      // trips FileOffer's own size>=0 validation. Drop it cleanly here rather
+      // than letting the ArgumentError propagate to `_onDelivered`'s catch-all.
+      // We can't send a targeted FILE_CANCEL — decode failed, so there's no
+      // fileId to reference — and the cap check below would reject an absurd
+      // size anyway once it's decodable.
       return;
     }
     final key = _hex(offer.fileId);
