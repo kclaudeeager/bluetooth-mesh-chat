@@ -10,8 +10,8 @@ Packet samplePacket({int ttl = 7}) => Packet(
       ttl: ttl,
       flags: PacketFlags.encrypted,
       messageId: Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]),
-      senderId: DeviceId.fromHex('aabbccddeeff0011'),
-      recipientId: DeviceId.fromHex('1100ffeeddccbbaa'),
+      senderId: DeviceId.fromHex('aabbccddeeff00112233445566778899'),
+      recipientId: DeviceId.fromHex('1100ffeeddccbbaa1122334455667788'),
       timestamp: 1750000000,
       payload: Uint8List.fromList([9, 9, 9]),
       signature: Uint8List(64),
@@ -35,7 +35,29 @@ void main() {
     expect(decoded.signature, p.signature);
   });
 
-  test('encoded length = 34 + payload + 64', () {
+  test('round-trips 16-byte sender/recipient ids (P6: 128-bit DeviceId '
+      'hardening)', () {
+    final p = Packet(
+      version: 1,
+      type: PacketType.message,
+      ttl: 7,
+      flags: 0,
+      messageId: Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]),
+      senderId: DeviceId.fromHex('aabbccddeeff00112233445566778899'),
+      recipientId: DeviceId.fromHex('99887766554433221100ffeeddccbbaa'),
+      timestamp: 1750000000,
+      payload: Uint8List.fromList([9, 9, 9]),
+      signature: Uint8List(64),
+    );
+    expect(p.senderId.bytes.length, 16);
+    expect(p.recipientId.bytes.length, 16);
+    final decoded = codec.decode(codec.encode(p));
+    expect(decoded.senderId, p.senderId);
+    expect(decoded.recipientId, p.recipientId);
+  });
+
+  test('encoded length = headerLength (50, 128-bit DeviceId) + payload + 64',
+      () {
     expect(codec.encode(samplePacket()).length,
         PacketCodec.headerLength + 3 + PacketCodec.signatureLength);
   });
@@ -66,7 +88,10 @@ void main() {
     expect(() => codec.decode(badType),
         throwsA(isA<PacketFormatException>()));
 
-    final badLen = Uint8List.fromList(full)..[32] = 200; // claims 200-byte payload
+    // Payload-length field is the 2 bytes right before the header ends
+    // (headerLength - 2); this holds regardless of DeviceId.length.
+    final badLen = Uint8List.fromList(full)
+      ..[PacketCodec.headerLength - 2] = 200; // claims 200-byte payload
     expect(() => codec.decode(badLen),
         throwsA(isA<PacketFormatException>()));
   });
@@ -78,7 +103,7 @@ void main() {
       ttl: 7,
       flags: 0,
       messageId: Uint8List(8),
-      senderId: DeviceId.fromHex('aabbccddeeff0011'),
+      senderId: DeviceId.fromHex('aabbccddeeff00112233445566778899'),
       recipientId: DeviceId.broadcast,
       timestamp: 0,
       payload: Uint8List(0),
@@ -94,8 +119,8 @@ void main() {
       ttl: 7,
       flags: 0,
       messageId: Uint8List(8),
-      senderId: DeviceId.fromHex('aabbccddeeff0011'),
-      recipientId: DeviceId.fromHex('1100ffeeddccbbaa'),
+      senderId: DeviceId.fromHex('aabbccddeeff00112233445566778899'),
+      recipientId: DeviceId.fromHex('1100ffeeddccbbaa1122334455667788'),
       timestamp: 0,
       payload: Uint8List(PacketCodec.maxPayload + 1),
       signature: Uint8List(64),
@@ -114,8 +139,8 @@ void main() {
       ttl: 7,
       flags: 0,
       messageId: mid,
-      senderId: DeviceId.fromHex('aabbccddeeff0011'),
-      recipientId: DeviceId.fromHex('1100ffeeddccbbaa'),
+      senderId: DeviceId.fromHex('aabbccddeeff00112233445566778899'),
+      recipientId: DeviceId.fromHex('1100ffeeddccbbaa1122334455667788'),
       timestamp: 0,
       payload: pay,
       signature: sig,

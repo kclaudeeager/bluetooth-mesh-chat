@@ -117,8 +117,8 @@ void main() {
     driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
   });
 
-  final myId = DeviceId.fromHex('a1' * 8);
-  final peerId = DeviceId.fromHex('b2' * 8);
+  final myId = DeviceId.fromHex('a1' * 16);
+  final peerId = DeviceId.fromHex('b2' * 16);
   final conversationId = MessageRepository.dmConversationId(peerId);
 
   testWidgets(
@@ -428,7 +428,7 @@ void main() {
     final fileMessage = Message(
       id: 'm-file',
       conversationId: conversationId,
-      senderId: 'a1a1a1a1a1a1a1a1',
+      senderId: myId.hex,
       kind: 'file',
       body: 'photo.jpg',
       fileId: 'deadbeef',

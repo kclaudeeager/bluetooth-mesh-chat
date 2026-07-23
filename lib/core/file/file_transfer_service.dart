@@ -64,8 +64,9 @@ import 'file_transfer_codec.dart';
 /// packets, each with its own independent `messageId`/timestamp from
 /// `MeshRouter.sendPacket`, so there is no single packet envelope to bind
 /// to. Instead the AAD is transfer-level and static:
-/// `fileId(16) ‖ senderId(8) ‖ recipientId(8)` (32 bytes) — see
-/// [_fileAad]. `fileId` is fresh random per transfer, so this still binds
+/// `fileId(16) ‖ senderId(DeviceId.length) ‖ recipientId(DeviceId.length)`
+/// (48 bytes as of P6, DeviceId widened to 128 bits) — see [_fileAad].
+/// `fileId` is fresh random per transfer, so this still binds
 /// the box to *this* transfer between *this* sender/recipient pair (a
 /// relayed/replayed box can't be relabeled onto a different fileId or
 /// sender/recipient without failing AEAD authentication), while being
@@ -758,7 +759,7 @@ class FileTransferService {
   }
 
   /// Transfer-level AAD (see class doc "AAD"):
-  /// `fileId(16) ‖ senderId(8) ‖ recipientId(8)`.
+  /// `fileId(16) ‖ senderId(DeviceId.length) ‖ recipientId(DeviceId.length)`.
   Uint8List _fileAad({
     required Uint8List fileId,
     required DeviceId senderId,

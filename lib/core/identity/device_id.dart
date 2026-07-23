@@ -1,9 +1,15 @@
 import 'dart:typed_data';
 
-/// 8-byte device identifier: first 8 bytes of SHA-256(Ed25519 public key).
-/// All-zero id addresses a broadcast (spec §6).
+/// 16-byte (128-bit) device identifier: first 16 bytes of SHA-256(Ed25519
+/// public key). All-zero id addresses a broadcast (spec §6).
+///
+/// Widened from 64 bits (P6 hardening): a 64-bit routing id is grindable
+/// (an attacker can brute-force a colliding fingerprint in feasible time),
+/// so this is bound into the wire `senderId`/`recipientId` and the crypto
+/// AAD at 128 bits instead. This is a wire-format change, not
+/// backward-compatible with an 8-byte build.
 class DeviceId {
-  static const int length = 8;
+  static const int length = 16;
 
   final Uint8List _bytes;
 

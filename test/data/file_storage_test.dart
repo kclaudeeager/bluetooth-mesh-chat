@@ -17,7 +17,7 @@ void main() {
     if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
   });
 
-  final from = DeviceId.fromHex('0102030405060708');
+  final from = DeviceId.fromHex('0102030405060708090a0b0c0d0e0f10');
 
   ReceivedFile receivedFile({
     String name = 'photo.jpg',

@@ -112,8 +112,49 @@ final fileStorageDirectoryProvider = FutureProvider<Directory>(
 
 /// Platform secure storage (Keystore on Android, Keychain on iOS) backing
 /// [identityStoreProvider]. Tests override this with `FakeSecureStorage`.
+///
+/// ## Hardened platform options (P6 Task 2)
+///
+/// The identity blob ([IdentityStore]'s persisted Ed25519/X25519 seeds) is
+/// this app's trust anchor, so it gets stricter-than-default platform
+/// options here, applied once at construction (rather than per-call in
+/// [IdentityStore]) so every read/write/delete automatically inherits them:
+///
+/// - iOS: `IOSOptions(accessibility:
+///   KeychainAccessibility.first_unlock_this_device)` — the keychain item is
+///   readable only after the device has been unlocked at least once since
+///   boot (vs. the plugin default `KeychainAccessibility.unlocked`, which
+///   requires the device to be *currently* unlocked), is never synced to
+///   iCloud (`synchronizable` stays at its default `false`), and — critically
+///   — the `_this_device` suffix means it is never restorable to a different
+///   device from an encrypted backup, unlike the plugin default.
+/// - Android: left at `AndroidOptions()`'s own defaults. The plan called for
+///   `AndroidOptions(encryptedSharedPreferences: true)`, but in the pinned
+///   plugin version (`flutter_secure_storage: ^10.3.1`, see
+///   `~/.pub-cache/hosted/pub.dev/flutter_secure_storage-10.3.1/lib/options/
+///   android_options.dart`) that parameter is `@Deprecated` and *ignored* —
+///   the Jetpack "EncryptedSharedPreferences" library it used to select is
+///   itself deprecated by Google, and the plugin auto-migrates every
+///   existing entry to its own cipher on first access regardless of this
+///   flag. That default cipher is already Keystore-backed
+///   `RSA_ECB_OAEPwithSHA_256andMGF1Padding` (key wrap) +
+///   `AES_GCM_NoPadding` (data) — strictly stronger than the old
+///   EncryptedSharedPreferences path — so passing the deprecated flag would
+///   both do nothing at runtime and break `flutter analyze`'s clean baseline
+///   for no benefit. `AndroidOptions()` is written out explicitly below (not
+///   just omitted) to document that this default *is* the deliberate,
+///   already-hardened choice for this plugin version.
+///
+/// [FakeSecureStorage] (used by every test override) ignores every
+/// `iOptions`/`aOptions` argument entirely (see that class's doc), so none
+/// of this affects test behavior.
 final secureStorageProvider = Provider<FlutterSecureStorage>((ref) {
-  return const FlutterSecureStorage();
+  return const FlutterSecureStorage(
+    iOptions: IOSOptions(
+      accessibility: KeychainAccessibility.first_unlock_this_device,
+    ),
+    aOptions: AndroidOptions(),
+  );
 });
 
 /// Persists/loads this device's [Identity] via [secureStorageProvider].

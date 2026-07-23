@@ -33,7 +33,8 @@ void main() {
     );
     expect(await payload.matchesSender(await alice.deviceId), isTrue);
     expect(
-        await payload.matchesSender(DeviceId.fromHex('0102030405060708')),
+        await payload
+            .matchesSender(DeviceId.fromHex('0102030405060708090a0b0c0d0e0f10')),
         isFalse);
   });
 

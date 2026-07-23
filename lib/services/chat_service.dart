@@ -25,7 +25,8 @@ import '../data/message_repository.dart';
 /// ## The AAD problem and how encrypt/decrypt are made to match
 ///
 /// `CryptoBox.aadFor(Packet)` binds the sealed box to
-/// `messageId(8) ‖ senderId(8) ‖ recipientId(8) ‖ timestampLE(4)` (spec §7).
+/// `messageId(8) ‖ senderId(16) ‖ recipientId(16) ‖ timestampLE(4)` (spec §7;
+/// senderId/recipientId are the 128-bit DeviceId per P6).
 /// But encryption must happen *before* `router.sendPacket` builds the
 /// `Packet` — and `messageId`/`timestamp` are normally generated inside
 /// `PacketBuilder`. This class resolves the ordering problem, not the AAD
@@ -37,7 +38,7 @@ import '../data/message_repository.dart';
 /// default to "generate as before" for every other caller). The `Packet`
 /// that is actually put on the wire therefore has exactly the header
 /// fields the AAD was computed from, so the receiver's
-/// `CryptoBox.aadFor(receivedPacket)` reproduces the identical 28 bytes and
+/// `CryptoBox.aadFor(receivedPacket)` reproduces the identical 44 bytes and
 /// decryption succeeds. See `test/services/chat_service_test.dart` for the
 /// round-trip proof and a tampered-header failure case.
 ///

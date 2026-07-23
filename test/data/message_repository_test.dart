@@ -6,8 +6,8 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   late AppDatabase db;
-  final alice = DeviceId.fromHex('0102030405060708');
-  final bob = DeviceId.fromHex('1112131415161718');
+  final alice = DeviceId.fromHex('0102030405060708090a0b0c0d0e0f10');
+  final bob = DeviceId.fromHex('1112131415161718191a1b1c1d1e1f10');
 
   setUp(() {
     db = AppDatabase(NativeDatabase.memory());
