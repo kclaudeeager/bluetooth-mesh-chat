@@ -51,10 +51,15 @@ dependencies:
   record: ^6.2.1
   just_audio: ^0.10.6
   image_picker: ^1.2.0
+  shelf: ^1.4.2
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
+
+  # Real HTTP client used by test/web_share/web_share_service_test.dart to
+  # hit a real (loopback) WebShareService shelf server end-to-end.
+  http: ^1.6.0
 
   # Needed directly (not just transitively via flutter_riverpod) so test
   # helpers can name the `Override` type (e.g. a `List<Override>` of
