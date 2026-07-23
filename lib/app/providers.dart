@@ -58,6 +58,8 @@ import '../services/voice_player.dart';
 import '../services/voice_recorder.dart';
 import '../transport/ble/ble_log.dart';
 import '../transport/ble/ble_transport.dart';
+import '../web_share/network_address.dart';
+import '../web_share/web_share_service.dart';
 import 'null_transport.dart';
 
 /// Disables Riverpod's built-in automatic retry-with-backoff for every
@@ -254,6 +256,33 @@ final voicePlayerProvider = Provider<VoicePlayer>((ref) {
   final player = JustAudioVoicePlayer();
   ref.onDispose(() => unawaited(player.dispose()));
   return player;
+});
+
+/// The injectable LAN/hotspot IPv4 address detector (see `lib/web_share/
+/// network_address.dart`) backing the "Share to anyone" (Wi-Fi + QR) flow.
+///
+/// The real app uses [NetworkInfoPlusAddressProvider] (backed by the
+/// `network_info_plus` plugin). Widget/unit tests override this with
+/// `FakeNetworkAddressProvider` so those tests never touch the real plugin,
+/// which isn't available under `flutter test`'s host platform.
+final networkAddressProvider = Provider<NetworkAddressProvider>((ref) {
+  return NetworkInfoPlusAddressProvider();
+});
+
+/// The [WebShareService] backing the "Share to anyone" (Wi-Fi + QR) flow: a
+/// temporary, token-scoped HTTP file server (see `lib/web_share/
+/// web_share_service.dart`) that lets an app-less device on the same
+/// network download shared files via a browser.
+///
+/// A single shared instance -- only one share session runs at a time (there
+/// is at most one session per [WebShareService], per that class's doc). On
+/// dispose (e.g. a test's `container.dispose()`, or this provider being
+/// invalidated), the running server -- if any -- is stopped so its socket
+/// isn't leaked past the provider's lifetime.
+final webShareServiceProvider = Provider<WebShareService>((ref) {
+  final service = WebShareService();
+  ref.onDispose(() => unawaited(service.stop()));
+  return service;
 });
 
 /// Reactive view of [bleLogSinkProvider]'s current log lines: yields the
