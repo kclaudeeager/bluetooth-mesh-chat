@@ -1,0 +1,44 @@
+# CI for a Flutter project — the GitHub "Dart" starter workflow does NOT work
+# here (this is Flutter, not plain Dart): it needs the Flutter SDK and the
+# `flutter` commands, not `dart pub get`/`dart analyze`/`dart test`.
+#
+# subosito/flutter-action is a widely-used third-party action (not certified
+# by GitHub) governed by its own terms.
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  analyze-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.41.1
+          channel: stable
+          cache: true
+
+      # drift's NativeDatabase (used by the in-memory DB in ~12 test files)
+      # loads the system SQLite at test time on the Linux runner.
+      - name: Install system SQLite
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-0
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      # The drift `*.g.dart` files are committed, so no build_runner step is
+      # needed. If a schema change ever lands without regenerating, uncomment:
+      # - name: Regenerate drift codegen
+      #   run: dart run build_runner build --delete-conflicting-outputs
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Run tests
+        run: flutter test
