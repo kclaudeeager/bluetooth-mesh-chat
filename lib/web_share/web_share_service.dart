@@ -68,14 +68,26 @@ class WebShareService {
     session.port = server.port;
     _session = session;
 
-    _expiryTimer = Timer(ttl, () {
-      if (session.state == ShareSessionState.serving) {
-        session.state = ShareSessionState.expired;
-        _updatesController.add(session);
-      }
-    });
+    _expiryTimer = Timer(ttl, () => unawaited(_expire()));
 
     return session;
+  }
+
+  /// Fires when [start]'s ttl elapses: flips `state` to `expired`, notifies
+  /// listeners, and — crucially — CLOSES the HttpServer so its socket/port is
+  /// released. Without the close, an expired session's server stayed bound
+  /// (leaking a port per share) even though its handler 410'd every request.
+  Future<void> _expire() async {
+    final session = _session;
+    if (session != null && session.state == ShareSessionState.serving) {
+      session.state = ShareSessionState.expired;
+      _updatesController.add(session);
+    }
+    final server = _server;
+    _server = null;
+    if (server != null) {
+      await server.close(force: true);
+    }
   }
 
   /// Ends the share early: cancels the expiry timer, closes the server
@@ -170,9 +182,16 @@ String _defaultTokenGen() {
 }
 
 /// Strips characters that could break out of the quoted
-/// `Content-Disposition` filename or inject a header/line break.
+/// `Content-Disposition` filename or inject a header/line break: the double
+/// quote (closes the quoted-string), the backslash (RFC quoted-string escape
+/// char — a trailing `\` before the closing quote is malformed and can make
+/// clients mis-parse the filename), and CR/LF (header injection).
 String _sanitizeHeaderValue(String value) {
-  return value.replaceAll('"', "'").replaceAll('\r', '').replaceAll('\n', '');
+  return value
+      .replaceAll('\\', '')
+      .replaceAll('"', "'")
+      .replaceAll('\r', '')
+      .replaceAll('\n', '');
 }
 
 /// Minimal HTML escaping so a filename like `"><script>` can't break out of

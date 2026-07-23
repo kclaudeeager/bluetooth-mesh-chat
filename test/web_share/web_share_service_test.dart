@@ -103,6 +103,41 @@ void main() {
     expect(response.headers['content-disposition'], contains("evil'.txt"));
   });
 
+  test('strips a backslash from the Content-Disposition filename', () async {
+    // A trailing backslash before the closing quote is a malformed RFC
+    // quoted-string escape and can make clients mis-parse the filename.
+    final session = await startOn(
+      files: [fileOf('evil\\.txt', 'text/plain', [1])],
+    );
+
+    final response = await client.get(session.urlFor(0));
+
+    expect(response.statusCode, 200);
+    final disposition = response.headers['content-disposition']!;
+    expect(disposition, isNot(contains('\\')));
+    expect(disposition, contains('evil.txt'));
+  });
+
+  test('expiry closes the server socket (port is released, not leaked)',
+      () async {
+    final session = await startOn(
+      files: [fileOf('x.txt', 'text/plain', [1])],
+      ttl: const Duration(milliseconds: 100),
+    );
+    final port = session.port;
+
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(session.state, ShareSessionState.expired);
+
+    // A raw socket to the (now-expired) port must be REFUSED — the server
+    // is closed, not merely 410-ing while still bound.
+    await expectLater(
+      Socket.connect(InternetAddress.loopbackIPv4, port,
+          timeout: const Duration(seconds: 2)),
+      throwsA(isA<SocketException>()),
+    );
+  });
+
   test('wrong token returns 404 for the page and for a file', () async {
     final session = await startOn(
       files: [fileOf('a.txt', 'text/plain', [1, 2, 3])],
@@ -168,11 +203,16 @@ void main() {
 
     expect(session.state, ShareSessionState.expired);
 
-    final pageResponse = await client.get(session.baseUrl);
-    final fileResponse = await client.get(session.urlFor(0));
-
-    expect(pageResponse.statusCode, anyOf(404, 410));
-    expect(fileResponse.statusCode, anyOf(404, 410));
+    // On expiry the server is CLOSED (not left bound 410-ing), so subsequent
+    // requests fail to connect rather than returning an HTTP status.
+    await expectLater(
+      client.get(session.baseUrl),
+      throwsA(isA<http.ClientException>()),
+    );
+    await expectLater(
+      client.get(session.urlFor(0)),
+      throwsA(isA<http.ClientException>()),
+    );
   });
 
   test('expiry is broadcast on updates', () async {
