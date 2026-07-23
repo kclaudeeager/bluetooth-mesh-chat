@@ -313,6 +313,33 @@ void main() {
   );
 
   testWidgets(
+    'Tapping the webshare AppBar action pushes ShareScreen',
+    (tester) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationsProvider.overrideWith(
+              (ref) => Stream.value(const <Conversation>[]),
+            ),
+          ],
+          child: MaterialApp(home: HomeScreen(displayName: 'Alice')),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('home-webshare-button')), findsOneWidget);
+      expect(find.byKey(const Key('share-screen')), findsNothing);
+
+      await tester.tap(find.byKey(const Key('home-webshare-button')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('share-screen')), findsOneWidget);
+      expect(find.byKey(const Key('home-screen')), findsNothing);
+    },
+  );
+
+  testWidgets(
     'Tapping the Nearby broadcast tile opens the Nearby channel ChatScreen',
     (tester) async {
       await tester.pumpWidget(

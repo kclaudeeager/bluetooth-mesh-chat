@@ -12,6 +12,7 @@ import '../../data/app_database.dart' hide Contact;
 import '../chat/chat_screen.dart';
 import '../contacts/contact_detail_screen.dart';
 import '../diagnostics/ble_diagnostics_screen.dart';
+import '../share/share_screen.dart';
 import '../widgets/delivery_tick.dart';
 
 /// The app's home screen, shown once identity is loaded and onboarding is
@@ -35,6 +36,18 @@ class HomeScreen extends StatelessWidget {
         appBar: AppBar(
           title: Text(displayName),
           actions: [
+            IconButton(
+              key: const Key('home-webshare-button'),
+              icon: const Icon(Icons.wifi_tethering),
+              tooltip: 'Share to anyone (Wi-Fi + QR)',
+              onPressed: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => const ShareScreen(),
+                  ),
+                );
+              },
+            ),
             IconButton(
               key: const Key('home-ble-diagnostics-button'),
               icon: const Icon(Icons.bluetooth_searching),
