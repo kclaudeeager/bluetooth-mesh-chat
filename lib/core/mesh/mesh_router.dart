@@ -221,8 +221,22 @@ class MeshRouter {
     }
     final isFirstContact = _contacts.byId(p.senderId) == null;
     _contacts.upsertFromAnnounce(p.senderId, payload);
-    if (p.ttl == maxTtl) {
-      // Unrelayed → the announcing device is on the other end of this link.
+
+    // Direct-peer binding is keyed to the TRANSPORT link identity (`from`),
+    // never `p.ttl`: ttl is unsigned (see `PacketCodec.signingBytes` — relays
+    // may decrement it) so any on-path relay can reset it to `maxTtl` before
+    // forwarding someone else's announce, forging a "this sender is one hop
+    // away" claim. Instead, whichever verified DeviceId FIRST proves itself
+    // on a given link (its own announce arriving over that live connection)
+    // owns that link's direct-peer slot for the connection's lifetime
+    // (`start()`'s peerEvents listener clears it on disconnect, letting a
+    // genuine reconnect re-bind cleanly). A later announce on the SAME link
+    // claiming a DIFFERENT senderId is necessarily relayed/multi-hop traffic
+    // — or a re-inflation attempt — and must not reassign who's on the
+    // other end; contacts still learned it above, so signature
+    // verification and relaying keep working for it either way.
+    final boundTo = _directPeers[from];
+    if (boundTo == null || boundTo == p.senderId) {
       _directPeers[from] = p.senderId;
       _peerConnected.add(p.senderId);
       for (final bytes in _forwardQueue.takeFor(p.senderId)) {
