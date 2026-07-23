@@ -259,4 +259,63 @@ void main() {
     // immediately after close(); only that both are real bound ports.
     expect(firstPort, isNot(0));
   });
+
+  test('stop() on a fresh instance with nothing started is a no-op', () async {
+    service = WebShareService();
+
+    // Must not throw, and must not emit an update -- there is no session.
+    final updates = <ShareSession>[];
+    final sub = service.updates.listen(updates.add);
+
+    await service.stop();
+
+    expect(updates, isEmpty);
+    await sub.cancel();
+  });
+
+  test('start() twice on the SAME instance self-stops the first: only the '
+      'second server stays bound (the first port is refused)', () async {
+    final first = await startOn(files: [fileOf('a.txt', 'text/plain', [1])]);
+    final firstPort = first.port;
+
+    // Same instance (service), NOT service.stop() first -- start() itself
+    // must close/replace the prior server.
+    final second = await service.start(
+      host: InternetAddress.loopbackIPv4.address,
+      files: [fileOf('b.txt', 'text/plain', [2])],
+      portPicker: () => 0,
+      tokenGen: () => 'second-token',
+    );
+
+    expect(first.state, ShareSessionState.stopped);
+    expect(second.state, ShareSessionState.serving);
+
+    // The first port must be refused -- the old server was actually closed,
+    // not merely overwritten/leaked.
+    await expectLater(
+      Socket.connect(InternetAddress.loopbackIPv4, firstPort,
+          timeout: const Duration(seconds: 2)),
+      throwsA(isA<SocketException>()),
+    );
+
+    // The second server is the one actually serving.
+    final response = await client.get(second.baseUrl);
+    expect(response.statusCode, 200);
+  });
+
+  test('a non-latin1 filename (CJK) yields a 200 download with a '
+      'latin1-safe Content-Disposition header and intact bytes', () async {
+    final bytes = List<int>.generate(50, (i) => i);
+    final session = await startOn(
+      files: [fileOf('photo-日本.jpg', 'image/jpeg', bytes)],
+    );
+
+    final response = await client.get(session.urlFor(0));
+
+    expect(response.statusCode, 200);
+    expect(response.bodyBytes, equals(Uint8List.fromList(bytes)));
+    final disposition = response.headers['content-disposition']!;
+    expect(disposition, contains('attachment; filename="photo-__.jpg"'));
+    expect(disposition.codeUnits.every((c) => c <= 255), isTrue);
+  });
 }

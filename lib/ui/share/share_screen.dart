@@ -15,8 +15,9 @@ import '../chat/chat_screen.dart' show mimeTypeForFileName;
 ///
 /// `pick` -> (tap "Pick files", network usable) -> `sharing` -> (Stop) ->
 /// `pick`; or `pick` -> (tap "Pick files", no network) -> `noNetwork` ->
-/// (Retry, network now usable) -> `sharing`.
-enum _ShareView { pick, noNetwork, sharing }
+/// (Retry, network now usable) -> `sharing`; or `pick`/`noNetwork` -> (the
+/// server fails to start) -> `error` -> (Retry) -> `sharing`.
+enum _ShareView { pick, noNetwork, sharing, error }
 
 /// "Share to anyone" (P4 Task 4): pick one or more files and serve them over
 /// a temporary, token-scoped local HTTP server (`WebShareService`) so a
@@ -55,6 +56,12 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
   List<ShareFile>? _pendingFiles;
   ShareSession? _session;
   bool _busy = false;
+
+  /// Set when [_checkNetworkAndShare]'s `_service.start(...)` throws (e.g. a
+  /// stale/changed Wi-Fi address the OS now refuses to bind, or an iOS
+  /// local-network permission not yet granted) -- shown by the `error` view.
+  /// Cleared on the next successful [_checkNetworkAndShare].
+  String? _error;
 
   /// Captured in [initState] (NOT read inside [dispose] itself) -- `ref` is
   /// backed by this element's `BuildContext` and is unsafe to use once the
@@ -134,15 +141,34 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
       return;
     }
 
-    // Shared app-wide instance -- always stop any prior session before
-    // starting a new one (see class doc + providers.dart).
-    await _service.stop();
-    final session = await _service.start(host: address.ip, files: files);
-    if (!mounted) return;
-    setState(() {
-      _session = session;
-      _view = _ShareView.sharing;
-    });
+    try {
+      // Shared app-wide instance -- always stop any prior session before
+      // starting a new one (see class doc + providers.dart).
+      await _service.stop();
+      final session = await _service.start(host: address.ip, files: files);
+      if (!mounted) return;
+      setState(() {
+        _session = session;
+        _error = null;
+        _view = _ShareView.sharing;
+      });
+    } catch (e) {
+      // `_service.start()` binds a real socket and can throw (e.g. a
+      // stale/changed IP the OS now refuses -- EADDRNOTAVAIL, or an iOS
+      // local-network permission not yet granted). Left uncaught, this ran
+      // as an unhandled error on an un-awaited Future from a button's
+      // onPressed -- the user was silently dumped back on the pick view
+      // with no explanation and no way to retry. Show a recoverable error
+      // state instead.
+      if (!mounted) return;
+      setState(() {
+        _error = 'Could not start sharing: $e';
+        _view = _ShareView.error;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(_error!)),
+      );
+    }
   }
 
   Future<void> _retry() async {
@@ -186,6 +212,11 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
         _ShareView.sharing => _SharingView(
           session: _session!,
           onStop: _stop,
+        ),
+        _ShareView.error => _ErrorView(
+          message: _error ?? 'Could not start sharing.',
+          busy: _busy,
+          onRetry: _retry,
         ),
       },
     );
@@ -252,6 +283,92 @@ class _NoNetworkView extends StatelessWidget {
   }
 }
 
+/// Shown when [_ShareScreenState._checkNetworkAndShare]'s `_service.start()`
+/// throws -- a recoverable error state (not a crash/silent drop) with a way
+/// to try again.
+class _ErrorView extends StatelessWidget {
+  const _ErrorView({
+    required this.message,
+    required this.busy,
+    required this.onRetry,
+  });
+
+  final String message;
+  final bool busy;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return Center(
+      key: const Key('share-error'),
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.error_outline,
+              size: 40,
+              color: colorScheme.error,
+            ),
+            const SizedBox(height: 12),
+            Text(message, textAlign: TextAlign.center),
+            const SizedBox(height: 16),
+            FilledButton(
+              key: const Key('share-retry-button'),
+              onPressed: busy ? null : onRetry,
+              child: const Text('Retry'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Shown by [_SharingView] once the streamed [ShareSession.state] is no
+/// longer `serving` (expired after its TTL, or stopped early) -- replaces
+/// the (now-dead) QR/URL/download-count so the screen doesn't keep showing
+/// a share that has actually ended.
+class _EndedView extends StatelessWidget {
+  const _EndedView({required this.onBack});
+
+  final VoidCallback onBack;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return Center(
+      key: const Key('share-expired'),
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.timer_off_outlined,
+              size: 40,
+              color: colorScheme.onSurfaceVariant,
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              'This share has ended.',
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 16),
+            FilledButton(
+              key: const Key('share-back-button'),
+              onPressed: onBack,
+              child: const Text('Back'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _SharingView extends ConsumerWidget {
   const _SharingView({required this.session, required this.onStop});
 
@@ -268,6 +385,16 @@ class _SharingView extends ConsumerWidget {
       initialData: session,
       builder: (context, snapshot) {
         final current = snapshot.data ?? session;
+
+        // The server auto-expires after its TTL (or was ended early via
+        // Stop) -- `state` flips off `serving` on the SAME streamed
+        // session, but until now this view kept showing the (now-dead)
+        // QR/URL/download-count as if still live. Render an ended state
+        // instead once that happens.
+        if (current.state != ShareSessionState.serving) {
+          return _EndedView(onBack: onStop);
+        }
+
         final url = current.baseUrl.toString();
 
         return SingleChildScrollView(

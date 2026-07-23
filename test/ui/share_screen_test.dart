@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:bluetooth_chat/app/providers.dart';
 import 'package:bluetooth_chat/ui/share/share_screen.dart';
@@ -22,6 +23,10 @@ class _FakeWebShareService implements WebShareService {
   ShareSession? scriptedSession;
   int stopCallCount = 0;
   int startCallCount = 0;
+
+  /// When set, [start] throws this instead of returning a session --
+  /// scripts the "server failed to bind" case (FIX 1).
+  Object? startError;
   final _controller = StreamController<ShareSession>.broadcast();
 
   @override
@@ -36,6 +41,8 @@ class _FakeWebShareService implements WebShareService {
     String Function()? tokenGen,
   }) async {
     startCallCount++;
+    final error = startError;
+    if (error != null) throw error;
     return scriptedSession ??
         ShareSession(
           id: 'fixed-id',
@@ -182,6 +189,107 @@ void main() {
       expect(fakeService.stopCallCount, 2);
       expect(find.byKey(const Key('share-pick-button')), findsOneWidget);
       expect(find.byKey(const Key('share-qr')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'a throwing start() shows a recoverable error state (not a crash), and '
+    'Retry can succeed once the underlying failure is gone (FIX 1)',
+    (tester) async {
+      final fakeNetwork = FakeNetworkAddressProvider(
+        const NetworkAddress(ip: '10.0.0.9', kind: NetworkKind.wifi),
+      );
+      final fakeService = _FakeWebShareService();
+      addTearDown(fakeService.dispose);
+      fakeService.startError = const SocketException('EADDRNOTAVAIL');
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            networkAddressProvider.overrideWithValue(fakeNetwork),
+            webShareServiceProvider.overrideWithValue(fakeService),
+          ],
+          child: MaterialApp(
+            home: ShareScreen(
+              debugPickShareFiles: () async => [_shareFile('report.txt')],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('share-pick-button')));
+      await tester.pumpAndSettle();
+
+      // No crash, and no silent fall-through to the QR/URL view.
+      expect(find.byKey(const Key('share-qr')), findsNothing);
+      expect(find.byKey(const Key('share-error')), findsOneWidget);
+      expect(find.byKey(const Key('share-retry-button')), findsOneWidget);
+
+      // Fix the underlying failure, then Retry.
+      fakeService.startError = null;
+      await tester.tap(find.byKey(const Key('share-retry-button')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('share-error')), findsNothing);
+      expect(find.byKey(const Key('share-qr')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'once the streamed session expires, the sharing view shows "share '
+    'has ended" instead of the live QR/URL (FIX 2)',
+    (tester) async {
+      final fakeNetwork = FakeNetworkAddressProvider(
+        const NetworkAddress(ip: '10.0.0.9', kind: NetworkKind.wifi),
+      );
+      final fakeService = _FakeWebShareService();
+      addTearDown(fakeService.dispose);
+      final scriptedSession = ShareSession(
+        id: 'sess-2',
+        token: 'tok-2',
+        port: 9100,
+        host: '10.0.0.9',
+        files: [_shareFile('photo.jpg', size: 2048)],
+      );
+      fakeService.scriptedSession = scriptedSession;
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            networkAddressProvider.overrideWithValue(fakeNetwork),
+            webShareServiceProvider.overrideWithValue(fakeService),
+          ],
+          child: MaterialApp(
+            home: ShareScreen(
+              debugPickShareFiles: () async => [_shareFile('photo.jpg')],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('share-pick-button')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('share-qr')), findsOneWidget);
+
+      // Simulate the TTL firing server-side: the real service flips state
+      // to expired and re-emits the SAME session on `updates`.
+      scriptedSession.state = ShareSessionState.expired;
+      fakeService.emit(scriptedSession);
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('share-qr')), findsNothing);
+      expect(find.byKey(const Key('share-expired')), findsOneWidget);
+
+      // A way back to pick.
+      await tester.tap(find.byKey(const Key('share-back-button')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('share-pick-button')), findsOneWidget);
     },
   );
 }

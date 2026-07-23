@@ -47,6 +47,13 @@ class WebShareService {
     int Function()? portPicker,
     String Function()? tokenGen,
   }) async {
+    // Self-guard against double-start on this instance: closes any prior
+    // server and cancels any prior expiry timer first (idempotent -- a
+    // no-op on a fresh instance with nothing running). The UI already
+    // stops-before-start on the shared singleton, but this makes the
+    // service safe on its own regardless of caller discipline.
+    await stop();
+
     final token = (tokenGen ?? _defaultTokenGen)();
     final requestedPort = (portPicker ?? () => 0)();
 
@@ -132,6 +139,7 @@ class WebShareService {
       }
       final file = session.files[index];
       final bytes = await file.readBytes();
+      // note: counts on read, not confirmed delivery
       session.downloadCount++;
       _updatesController.add(session);
       return shelf.Response.ok(
@@ -156,11 +164,20 @@ String _defaultTokenGen() {
 /// `Content-Disposition` filename or inject a header/line break: the double
 /// quote (closes the quoted-string), the backslash (RFC quoted-string escape
 /// char — a trailing `\` before the closing quote is malformed and can make
-/// clients mis-parse the filename), and CR/LF (header injection).
+/// clients mis-parse the filename), and CR/LF (header injection). Finally,
+/// replaces any code unit past 255 (e.g. CJK characters, emoji) with `_` --
+/// `dart:io` writes header values as latin1, so an unstripped non-latin1
+/// filename would throw and 500 that one download. This is a cheap,
+/// always-safe ASCII fallback; full RFC 5987 `filename*=UTF-8''` (which
+/// would preserve the original characters for clients that support it) is
+/// deliberately not implemented here.
 String _sanitizeHeaderValue(String value) {
-  return value
+  final stripped = value
       .replaceAll('\\', '')
       .replaceAll('"', "'")
       .replaceAll('\r', '')
       .replaceAll('\n', '');
+  return String.fromCharCodes(
+    stripped.codeUnits.map((unit) => unit > 255 ? 0x5F /* '_' */ : unit),
+  );
 }
