@@ -28,7 +28,7 @@ import 'test_harness.dart';
 /// `scannerBuilder` (see `scan_verify_screen_test.dart`) -- exactly the seam
 /// the task asked for so no widget test here ever needs a real camera.
 void main() {
-  final contactId = DeviceId.fromHex('a1' * 8);
+  final contactId = DeviceId.fromHex('a1' * 16);
 
   Future<void> pumpScreen(
     WidgetTester tester, {

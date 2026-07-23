@@ -99,26 +99,31 @@ void main() {
     );
   });
 
-  test('aadFor builds messageId|senderId|recipientId|timestampLE, 28 bytes', () {
+  test(
+      'aadFor builds messageId|senderId|recipientId|timestampLE, 44 bytes '
+      '(P6: 128-bit DeviceId widens sender/recipient from 8 to 16 bytes '
+      'each)', () {
     final packet = Packet(
       version: 1,
       type: PacketType.message,
       ttl: 7,
       flags: 0,
       messageId: Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]),
-      senderId: DeviceId.fromHex('aabbccddeeff0011'),
-      recipientId: DeviceId.fromHex('1100ffeeddccbbaa'),
+      senderId: DeviceId.fromHex('aabbccddeeff00112233445566778899'),
+      recipientId: DeviceId.fromHex('1100ffeeddccbbaa1122334455667788'),
       timestamp: 1750000000,
       payload: Uint8List(0),
       signature: Uint8List(64),
     );
     final aad = CryptoBox.aadFor(packet);
-    expect(aad.length, 28);
+    expect(aad.length, 44);
     expect(aad.sublist(0, 8), [1, 2, 3, 4, 5, 6, 7, 8]);
-    expect(aad.sublist(8, 16), DeviceId.fromHex('aabbccddeeff0011').bytes);
-    expect(aad.sublist(16, 24), DeviceId.fromHex('1100ffeeddccbbaa').bytes);
+    expect(aad.sublist(8, 24),
+        DeviceId.fromHex('aabbccddeeff00112233445566778899').bytes);
+    expect(aad.sublist(24, 40),
+        DeviceId.fromHex('1100ffeeddccbbaa1122334455667788').bytes);
     final expectedTs = Uint8List(4)
       ..buffer.asByteData().setUint32(0, 1750000000, Endian.little);
-    expect(aad.sublist(24, 28), expectedTs);
+    expect(aad.sublist(40, 44), expectedTs);
   });
 }

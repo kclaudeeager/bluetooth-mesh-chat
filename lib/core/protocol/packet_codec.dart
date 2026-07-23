@@ -11,8 +11,21 @@ class PacketFormatException implements Exception {
 }
 
 /// Binary codec for the spec §6 layout (little-endian).
+///
+/// Header layout (offsets in bytes): version(1) type(1) ttl(1) flags(1)
+/// messageId(8) senderId(DeviceId.length) recipientId(DeviceId.length)
+/// timestamp(4, uint32 LE) payloadLength(2, uint16 LE). `messageId` is the
+/// packet dedup key and stays a fixed 8 bytes (separate from — and NOT
+/// widened alongside — `DeviceId`, per P6 hardening); `senderId`/
+/// `recipientId` scale with `DeviceId.length` (128-bit as of P6).
 class PacketCodec {
-  static const int headerLength = 34;
+  static const int _messageIdOffset = 4;
+  static const int _messageIdLength = 8;
+  static const int _senderOffset = _messageIdOffset + _messageIdLength;
+  static const int _recipientOffset = _senderOffset + DeviceId.length;
+  static const int _timestampOffset = _recipientOffset + DeviceId.length;
+  static const int _payloadLengthOffset = _timestampOffset + 4;
+  static const int headerLength = _payloadLengthOffset + 2;
   static const int signatureLength = 64;
   static const int maxPayload = 65535;
   static const int version = 1;
@@ -30,11 +43,11 @@ class PacketCodec {
     out[1] = p.type.wire;
     out[2] = p.ttl;
     out[3] = p.flags;
-    out.setRange(4, 12, p.messageId);
-    out.setRange(12, 20, p.senderId.bytes);
-    out.setRange(20, 28, p.recipientId.bytes);
-    bd.setUint32(28, p.timestamp, Endian.little);
-    bd.setUint16(32, p.payload.length, Endian.little);
+    out.setRange(_messageIdOffset, _senderOffset, p.messageId);
+    out.setRange(_senderOffset, _recipientOffset, p.senderId.bytes);
+    out.setRange(_recipientOffset, _timestampOffset, p.recipientId.bytes);
+    bd.setUint32(_timestampOffset, p.timestamp, Endian.little);
+    bd.setUint16(_payloadLengthOffset, p.payload.length, Endian.little);
     out.setRange(headerLength, headerLength + p.payload.length, p.payload);
     out.setRange(headerLength + p.payload.length, out.length, p.signature);
     return out;
@@ -52,7 +65,7 @@ class PacketCodec {
       throw PacketFormatException('unknown type 0x${bytes[1].toRadixString(16)}');
     }
     final bd = ByteData.sublistView(bytes);
-    final payloadLength = bd.getUint16(32, Endian.little);
+    final payloadLength = bd.getUint16(_payloadLengthOffset, Endian.little);
     if (bytes.length != headerLength + payloadLength + signatureLength) {
       throw PacketFormatException(
           'length mismatch: field says $payloadLength, have ${bytes.length}');
@@ -62,10 +75,13 @@ class PacketCodec {
       type: type,
       ttl: bytes[2],
       flags: bytes[3],
-      messageId: Uint8List.fromList(bytes.sublist(4, 12)),
-      senderId: DeviceId(Uint8List.fromList(bytes.sublist(12, 20))),
-      recipientId: DeviceId(Uint8List.fromList(bytes.sublist(20, 28))),
-      timestamp: bd.getUint32(28, Endian.little),
+      messageId:
+          Uint8List.fromList(bytes.sublist(_messageIdOffset, _senderOffset)),
+      senderId: DeviceId(
+          Uint8List.fromList(bytes.sublist(_senderOffset, _recipientOffset))),
+      recipientId: DeviceId(Uint8List.fromList(
+          bytes.sublist(_recipientOffset, _timestampOffset))),
+      timestamp: bd.getUint32(_timestampOffset, Endian.little),
       payload: Uint8List.fromList(
           bytes.sublist(headerLength, headerLength + payloadLength)),
       signature: Uint8List.fromList(

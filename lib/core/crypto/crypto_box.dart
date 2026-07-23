@@ -23,7 +23,9 @@ class CryptoBox {
       Uint8List.fromList('btchat-dm-v1'.codeUnits);
 
   /// AAD binding a DM box to its packet envelope (spec §7):
-  /// `messageId(8) ‖ senderId(8) ‖ recipientId(8) ‖ timestampLE(4)`.
+  /// `messageId(8) ‖ senderId(DeviceId.length) ‖ recipientId(DeviceId.length)
+  /// ‖ timestampLE(4)` — 8 + 16 + 16 + 4 = 44 bytes as of P6 (DeviceId
+  /// widened to 128 bits; `messageId` is a separate, still-8-byte dedup key).
   ///
   /// Built from raw fields (not a [Packet]) so a caller can compute the AAD
   /// *before* a wire [Packet] exists — e.g. `ChatService.sendDm` must encrypt

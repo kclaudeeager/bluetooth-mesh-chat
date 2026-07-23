@@ -7,8 +7,8 @@ Uint8List blob(int size, int fill) =>
     Uint8List.fromList(List.filled(size, fill));
 
 void main() {
-  final carol = DeviceId.fromHex('0102030405060708');
-  final dave = DeviceId.fromHex('1112131415161718');
+  final carol = DeviceId.fromHex('0102030405060708090a0b0c0d0e0f10');
+  final dave = DeviceId.fromHex('1112131415161718191a1b1c1d1e1f10');
 
   test('takeFor returns FIFO entries for that recipient only, and removes them',
       () {

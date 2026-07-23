@@ -49,8 +49,8 @@ Contact _contact(DeviceId id, String displayName) => Contact(
 );
 
 void main() {
-  final myId = DeviceId.fromHex('a1' * 8);
-  final bobId = DeviceId.fromHex('b2' * 8);
+  final myId = DeviceId.fromHex('a1' * 16);
+  final bobId = DeviceId.fromHex('b2' * 16);
 
   testWidgets('Chats tab renders each conversation with the resolved name, a '
       'last-message preview, and a delivery tick only on MY last message', (
@@ -180,8 +180,8 @@ void main() {
     'Nearby tab renders the broadcast tile, the contact list, and reflects '
     'the reachable state from nearbyStateProvider',
     (tester) async {
-      final carolId = DeviceId.fromHex('c3' * 8);
-      final daveId = DeviceId.fromHex('d4' * 8);
+      final carolId = DeviceId.fromHex('c3' * 16);
+      final daveId = DeviceId.fromHex('d4' * 16);
       final nearbyState = NearbyState(
         contacts: [_contact(carolId, 'Carol'), _contact(daveId, 'Dave')],
         reachableContactIds: {carolId.hex},
