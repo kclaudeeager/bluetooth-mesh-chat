@@ -89,6 +89,24 @@ import 'file_transfer_codec.dart';
 ///
 /// ## Resume
 ///
+/// ## Resource caps / buffer release
+///
+/// `offer.size` (and the derived `totalChunks`/bitmap size) is
+/// attacker-controlled, and this service otherwise has no cap on how many
+/// transfers, or how much buffered ciphertext/plaintext, it keeps in RAM —
+/// so [_onOffer] rejects (via `FILE_CANCEL`, [FileCancelReason.rejected])
+/// any offer whose `size` exceeds [maxIncomingFileBytes], or that would push
+/// the number of live (non-terminal) incoming transfers past
+/// [maxConcurrentIncoming], before ever creating an `_IncomingTransfer` or
+/// computing a bitmap for it. Separately, once a transfer goes terminal —
+/// incoming: right after [onFileReceived] fires; outgoing: on `complete`,
+/// `cancelled`, or `failed` — its large buffer (`plaintext`/`chunksBySeq`
+/// for incoming, `chunks` for outgoing) is released, leaving only the small
+/// fields `progressOf` needs to keep reporting the final state. See
+/// [receivedBytes] for what that means for callers.
+///
+/// ## Resume
+///
 /// Resume falls out of the cumulative bitmap: the sender only ever resends
 /// chunks NOT in the most recent ACK's received-set, so any gap (dropped
 /// packet, or everything sent while a link was down) is naturally covered
@@ -121,6 +139,15 @@ class FileTransferService {
   /// Called once a received file's bytes are decrypted and SHA-256-verified.
   final void Function(ReceivedFile file)? onFileReceived;
 
+  /// Reject an inbound `FILE_OFFER` whose (attacker-controlled) `offer.size`
+  /// exceeds this many bytes — see [_onOffer]. Default 64 MiB.
+  final int maxIncomingFileBytes;
+
+  /// Reject an inbound `FILE_OFFER` if accepting it would leave more than
+  /// this many concurrent, non-terminal incoming transfers live — see
+  /// [_onOffer]. Default 16.
+  final int maxConcurrentIncoming;
+
   DeviceId? _selfId;
   StreamSubscription<Packet>? _sub;
   StreamSubscription<DeviceId>? _peerSub;
@@ -139,6 +166,8 @@ class FileTransferService {
     this.ackEveryChunks = 4,
     this.shouldAccept,
     this.onFileReceived,
+    this.maxIncomingFileBytes = 64 * 1024 * 1024,
+    this.maxConcurrentIncoming = 16,
   }) : crypto = crypto ?? CryptoBox();
 
   /// Every progress/state update, for every transfer (both directions).
@@ -171,6 +200,15 @@ class FileTransferService {
 
   /// The decrypted, SHA-256-verified bytes of a completed INCOMING transfer,
   /// or null if unknown/not yet complete.
+  ///
+  /// Also null once the transfer's plaintext buffer has been released after
+  /// completion (see class doc "Resource caps / buffer release" and
+  /// [_finishIncoming]) — by the time [onFileReceived] fires the bytes are
+  /// already handed to the caller (and, in production, persisted to disk +
+  /// DB by the composition root), so nothing depends on this in-memory copy
+  /// surviving past that point. Callers that need the bytes must capture
+  /// them from [onFileReceived] (or persist them there); don't rely on this
+  /// getter after a transfer has gone terminal.
   Uint8List? receivedBytes(Uint8List fileId) =>
       _incoming[_hex(fileId)]?.plaintext;
 
@@ -188,6 +226,7 @@ class FileTransferService {
         payload: encodeCancel(
             FileCancel(fileId: fileId, reason: FileCancelReason.userCancelled)),
       );
+      _releaseOutgoing(out);
       return;
     }
     final inc = _incoming[key];
@@ -200,6 +239,7 @@ class FileTransferService {
         payload: encodeCancel(
             FileCancel(fileId: fileId, reason: FileCancelReason.userCancelled)),
       );
+      _releaseIncoming(inc);
     }
   }
 
@@ -230,6 +270,7 @@ class FileTransferService {
         sha256: plainSha,
         chunks: const [],
       )..state = TransferState.failed;
+      _releaseOutgoing(transfer); // already terminal; keep the invariant
       _outgoing[_hex(fileId)] = transfer;
       _emit(transfer.progress());
       return _handleFor(fileId);
@@ -353,6 +394,28 @@ class FileTransferService {
       return;
     }
 
+    // Resource caps (P5 hardening, P3 review I1): reject BEFORE allocating
+    // anything for this transfer. `offer.size` is attacker-controlled — an
+    // oversized value would otherwise flow straight into `totalChunks` below
+    // and, from there, into a huge `FILE_ACK` bitmap allocation the first
+    // time one is built. `maxConcurrentIncoming` bounds how many such
+    // transfers (each holding a growing ciphertext map) can be live at once,
+    // regardless of individual size. Mirrors the `shouldAccept` rejection
+    // above: no `_IncomingTransfer` is created, so there is nothing for
+    // `progressOf`/`receivedBytes` to ever report for this `fileId`.
+    final liveIncoming =
+        _incoming.values.where((t) => !_isTerminal(t.state)).length;
+    if (offer.size > maxIncomingFileBytes ||
+        liveIncoming >= maxConcurrentIncoming) {
+      await router.sendPacket(
+        type: PacketType.fileCancel,
+        recipient: p.senderId,
+        payload: encodeCancel(
+            FileCancel(fileId: offer.fileId, reason: FileCancelReason.rejected)),
+      );
+      return;
+    }
+
     // See class doc "Chunk size / totalChunks derivation": ciphertext length
     // is always plaintext size + CryptoBox's fixed 60-byte overhead.
     final cipherLength = offer.size + CryptoBox.minBoxLength;
@@ -401,16 +464,21 @@ class FileTransferService {
   Future<void> _sendMissingChunks(_OutgoingTransfer transfer) async {
     if (transfer.state != TransferState.transferring) return;
     if (transfer.sendingChunks) return;
+    // Invariant: `chunks` is non-null exactly while the transfer is
+    // non-terminal (see `_releaseOutgoing`); the state check above already
+    // guarantees that here, but guard defensively rather than force-unwrap.
+    final chunks = transfer.chunks;
+    if (chunks == null) return;
     transfer.sendingChunks = true;
     try {
-      for (var seq = 0; seq < transfer.chunks.length; seq++) {
+      for (var seq = 0; seq < chunks.length; seq++) {
         if (transfer.ackedSeqs.contains(seq)) continue;
         if (transfer.state != TransferState.transferring) break;
         await router.sendPacket(
           type: PacketType.fileChunk,
           recipient: transfer.to,
-          payload: encodeChunk(FileChunk(
-              fileId: transfer.fileId, seq: seq, bytes: transfer.chunks[seq])),
+          payload: encodeChunk(
+              FileChunk(fileId: transfer.fileId, seq: seq, bytes: chunks[seq])),
         );
       }
     } finally {
@@ -429,16 +497,19 @@ class FileTransferService {
     if (transfer == null) return;
     if (transfer.to != p.senderId) return;
     if (_isTerminal(transfer.state)) return;
-    if (ack.totalChunks != transfer.chunks.length) return; // stale/mismatched
+    // Invariant: non-null while non-terminal (see `_releaseOutgoing`); the
+    // `_isTerminal` check above guarantees that here.
+    final chunks = transfer.chunks!;
+    if (ack.totalChunks != chunks.length) return; // stale/mismatched
 
     final receivedSeqs = receivedFromBitmap(ack.bitmap, ack.totalChunks);
     transfer.ackedSeqs = receivedSeqs;
-    transfer.bytesTransferred = transfer.chunks.isEmpty
+    transfer.bytesTransferred = chunks.isEmpty
         ? transfer.totalBytes
-        : (transfer.totalBytes * receivedSeqs.length) ~/ transfer.chunks.length;
+        : (transfer.totalBytes * receivedSeqs.length) ~/ chunks.length;
     _emit(transfer.progress());
 
-    if (receivedSeqs.length == transfer.chunks.length) {
+    if (receivedSeqs.length == chunks.length) {
       transfer.state = TransferState.complete;
       transfer.bytesTransferred = transfer.totalBytes;
       _emit(transfer.progress());
@@ -447,6 +518,7 @@ class FileTransferService {
         recipient: transfer.to,
         payload: encodeComplete(FileComplete(transfer.fileId)),
       );
+      _releaseOutgoing(transfer);
     } else {
       await _sendMissingChunks(transfer);
     }
@@ -559,6 +631,11 @@ class FileTransferService {
       mime: transfer.mime,
       bytes: plaintext,
     ));
+    // Bytes are surfaced (and, in production, persisted to disk + DB by the
+    // composition root) via the callback above — release the in-memory
+    // copies now rather than holding them for the app's lifetime. See
+    // `receivedBytes` doc.
+    _releaseIncoming(transfer);
   }
 
   Future<void> _failIntegrity(_IncomingTransfer transfer) async {
@@ -570,6 +647,7 @@ class FileTransferService {
       payload: encodeCancel(FileCancel(
           fileId: transfer.fileId, reason: FileCancelReason.integrityFailure)),
     );
+    _releaseIncoming(transfer);
   }
 
   Future<void> _onComplete(Packet p) async {
@@ -605,12 +683,28 @@ class FileTransferService {
     if (out != null && out.to == p.senderId && !_isTerminal(out.state)) {
       out.state = terminal;
       _emit(out.progress());
+      _releaseOutgoing(out);
     }
     final inc = _incoming[key];
     if (inc != null && inc.from == p.senderId && !_isTerminal(inc.state)) {
       inc.state = terminal;
       _emit(inc.progress());
+      _releaseIncoming(inc);
     }
+  }
+
+  /// Releases the large ciphertext-chunk buffer of a now-terminal outgoing
+  /// transfer, keeping only its small terminal [TransferProgress] fields.
+  static void _releaseOutgoing(_OutgoingTransfer t) {
+    t.chunks = null;
+  }
+
+  /// Releases the large ciphertext-chunk map (and decrypted plaintext, if
+  /// any) of a now-terminal incoming transfer, keeping only its small
+  /// terminal [TransferProgress] fields.
+  static void _releaseIncoming(_IncomingTransfer t) {
+    t.chunksBySeq.clear();
+    t.plaintext = null;
   }
 
   void _emit(TransferProgress p) {
@@ -729,7 +823,9 @@ class _OutgoingTransfer {
   final String mime;
   final int totalBytes;
   final Uint8List sha256;
-  final List<Uint8List> chunks;
+  // Nulled once terminal (see `FileTransferService._releaseOutgoing`) —
+  // non-null iff `state` is non-terminal.
+  List<Uint8List>? chunks;
 
   Set<int> ackedSeqs = {};
   TransferState state = TransferState.offering;

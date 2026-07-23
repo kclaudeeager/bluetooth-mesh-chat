@@ -35,6 +35,8 @@ class FileNode {
     int ackEveryChunks = 4,
     bool Function(FileOffer, DeviceId)? shouldAccept,
     void Function(ReceivedFile)? onFileReceived,
+    int maxIncomingFileBytes = 64 * 1024 * 1024,
+    int maxConcurrentIncoming = 16,
   }) async {
     final identity = await Identity.generate(displayName: name);
     final contacts = InMemoryContactStore();
@@ -52,6 +54,8 @@ class FileNode {
       ackEveryChunks: ackEveryChunks,
       shouldAccept: shouldAccept,
       onFileReceived: onFileReceived,
+      maxIncomingFileBytes: maxIncomingFileBytes,
+      maxConcurrentIncoming: maxConcurrentIncoming,
     );
     await fts.start();
     return FileNode._(identity, router, contacts, fts);
@@ -174,15 +178,18 @@ void main() {
       expect(aDone.bytesTransferred, aDone.totalBytes);
       expect(bDone.totalBytes, bytes.length);
 
-      final gotBytes = b.fts.receivedBytes(handle.fileId);
-      expect(gotBytes, isNotNull);
-      expect(gotBytes, equals(bytes));
-      expect(await sha256Of(gotBytes!), equals(await sha256Of(bytes)));
-
-      // onFileReceived callback fired with the same verified bytes.
+      // onFileReceived callback fired with the same verified bytes — this is
+      // the durable copy (a real composition root persists it to disk + DB
+      // from here); the in-memory plaintext buffer is released right after
+      // this fires (Task 1 hardening, buffer release — see the dedicated
+      // group below), so it's no longer the source of truth post-terminal.
       expect(received, isNotNull);
       expect(received!.bytes, equals(bytes));
+      expect(await sha256Of(received!.bytes), equals(await sha256Of(bytes)));
       expect(received!.name, 'photo.bin');
+
+      expect(b.fts.receivedBytes(handle.fileId), isNull);
+      expect(b.fts.progressOf(handle.fileId)?.state, TransferState.complete);
     });
   });
 
@@ -201,7 +208,11 @@ void main() {
       // rather than repeatedly during the burst -- isolating the
       // reconnect-triggered resend so it can be counted precisely below.
       final a = await FileNode.create(net, 'A', chunkSize: 80, ackEveryChunks: 1000);
-      final b = await FileNode.create(net, 'B', chunkSize: 80, ackEveryChunks: 1000);
+      ReceivedFile? received;
+      final b = await FileNode.create(net, 'B',
+          chunkSize: 80,
+          ackEveryChunks: 1000,
+          onFileReceived: (f) => received = f);
 
       final chunkSendLog = <int>[];
       final tap = net.node('TAP');
@@ -269,7 +280,10 @@ void main() {
 
       expect(bDone.state, TransferState.complete);
       expect(aDone.state, TransferState.complete);
-      expect(b.fts.receivedBytes(handle.fileId), equals(bytes));
+      expect(received, isNotNull);
+      expect(received!.bytes, equals(bytes));
+      // Released once surfaced via onFileReceived (Task 1 hardening).
+      expect(b.fts.receivedBytes(handle.fileId), isNull);
 
       // Resume, not a from-scratch restart: only the handful of chunks B
       // never received are sent again after the reconnect -- nowhere near
@@ -286,7 +300,9 @@ void main() {
       final net = InMemoryNetwork();
       final a = await FileNode.create(net, 'A', chunkSize: 100);
       final r = await RelayNode.create(net, 'R');
-      final b = await FileNode.create(net, 'B', chunkSize: 100);
+      ReceivedFile? received;
+      final b = await FileNode.create(net, 'B',
+          chunkSize: 100, onFileReceived: (f) => received = f);
 
       final tap = net.node('TAP');
       final tapFrames = <InboundFrame>[];
@@ -310,7 +326,10 @@ void main() {
 
       final bDone = await waitForTerminal(b.fts, handle.fileId);
       expect(bDone.state, TransferState.complete);
-      expect(b.fts.receivedBytes(handle.fileId), equals(bytes));
+      expect(received, isNotNull);
+      expect(received!.bytes, equals(bytes));
+      // Released once surfaced via onFileReceived (Task 1 hardening).
+      expect(b.fts.receivedBytes(handle.fileId), isNull);
 
       // Collect every FILE_CHUNK for this transfer as relayed through R,
       // and prove none of them contain the plaintext.
@@ -508,6 +527,117 @@ void main() {
         return const PacketCodec().decode(full).type == PacketType.fileOffer;
       });
       expect(sawOffer, isFalse);
+    });
+  });
+
+  group('FileTransferService: resource caps (P5 hardening, P3 review I1)', () {
+    test('an OFFER whose size exceeds a tiny maxIncomingFileBytes cap is '
+        'rejected: the receiver never creates/delivers the transfer, and '
+        'the sender observes a cancel/failure', () async {
+      final net = InMemoryNetwork();
+      final a = await FileNode.create(net, 'A', chunkSize: 100);
+      final b = await FileNode.create(net, 'B',
+          chunkSize: 100, maxIncomingFileBytes: 500);
+      net.link('A', 'B');
+      await settle();
+
+      final bId = await b.id;
+      final bytes = _bytesOf(2000, seed: 11); // well above the 500-byte cap
+
+      final handle = await a.fts.sendFile(
+        to: bId,
+        name: 'toobig.bin',
+        mime: 'application/octet-stream',
+        bytes: bytes,
+      );
+
+      // Sender sees the rejection as a cancel/failure...
+      final aDone = await waitForTerminal(a.fts, handle.fileId);
+      expect(aDone.state, TransferState.failed);
+
+      // ...and the receiver never even created a transfer for it (as
+      // opposed to creating one and then marking it failed) -- there is
+      // nothing to report, ever, for this fileId, and no bytes delivered.
+      await settle();
+      expect(b.fts.progressOf(handle.fileId), isNull);
+      expect(b.fts.receivedBytes(handle.fileId), isNull);
+    });
+
+    test('with a small maxConcurrentIncoming, the (N+1)-th concurrent offer '
+        'is rejected while the first N proceed', () async {
+      final net = InMemoryNetwork();
+      final a = await FileNode.create(net, 'A', chunkSize: 100);
+      final b = await FileNode.create(net, 'B',
+          chunkSize: 100, maxConcurrentIncoming: 2);
+      net.link('A', 'B');
+      await settle();
+
+      final bId = await b.id;
+
+      // Hand-craft bare FILE_OFFERs (no chunks ever sent) so each incoming
+      // transfer sits in `accepted` indefinitely -- isolating the
+      // concurrency cap from any transfer actually completing.
+      Future<Uint8List> offerOnly(int seed) async {
+        final fileId = newFileId();
+        final plaintext = _bytesOf(50, seed: seed);
+        final sha = await sha256Of(plaintext);
+        await a.router.sendPacket(
+          type: PacketType.fileOffer,
+          recipient: bId,
+          payload: encodeOffer(FileOffer(
+            fileId: fileId,
+            name: 'f$seed.bin',
+            mime: 'application/octet-stream',
+            size: plaintext.length,
+            sha256: sha,
+          )),
+        );
+        await settle();
+        return fileId;
+      }
+
+      final id1 = await offerOnly(1);
+      final id2 = await offerOnly(2);
+      final id3 = await offerOnly(3);
+
+      // First N (=2) accepted and tracked...
+      expect(b.fts.progressOf(id1)?.state, TransferState.accepted);
+      expect(b.fts.progressOf(id2)?.state, TransferState.accepted);
+      // ...the (N+1)-th never gets a transfer at all.
+      expect(b.fts.progressOf(id3), isNull);
+    });
+  });
+
+  group('FileTransferService: buffer release after completion', () {
+    test('after a completed incoming transfer surfaces via onFileReceived, '
+        'the in-memory plaintext is released (receivedBytes -> null) but '
+        'progressOf still reports complete', () async {
+      final net = InMemoryNetwork();
+      final a = await FileNode.create(net, 'A', chunkSize: 60);
+      ReceivedFile? received;
+      final b = await FileNode.create(net, 'B',
+          chunkSize: 60, onFileReceived: (f) => received = f);
+      net.link('A', 'B');
+      await settle();
+
+      final bId = await b.id;
+      final bytes = _bytesOf(300, seed: 21);
+
+      final handle = await a.fts.sendFile(
+        to: bId,
+        name: 'small.bin',
+        mime: 'application/octet-stream',
+        bytes: bytes,
+      );
+
+      final bDone = await waitForTerminal(b.fts, handle.fileId);
+      expect(bDone.state, TransferState.complete);
+
+      expect(received, isNotNull);
+      expect(received!.bytes, equals(bytes));
+
+      expect(b.fts.receivedBytes(handle.fileId), isNull);
+      expect(b.fts.progressOf(handle.fileId)?.state, TransferState.complete);
     });
   });
 }
