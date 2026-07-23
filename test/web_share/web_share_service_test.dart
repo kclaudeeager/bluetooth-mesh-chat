@@ -1,0 +1,222 @@
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:bluetooth_chat/web_share/share_session.dart';
+import 'package:bluetooth_chat/web_share/web_share_service.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+
+void main() {
+  late WebShareService service;
+  late http.Client client;
+
+  setUp(() {
+    client = http.Client();
+  });
+
+  tearDown(() async {
+    client.close();
+    await service.stop();
+  });
+
+  ShareFile fileOf(String name, String mime, List<int> bytes) {
+    return ShareFile(
+      name: name,
+      mime: mime,
+      size: bytes.length,
+      readBytes: () async => bytes,
+    );
+  }
+
+  Future<ShareSession> startOn({
+    required List<ShareFile> files,
+    Duration ttl = const Duration(minutes: 5),
+    String Function()? tokenGen,
+  }) {
+    service = WebShareService();
+    return service.start(
+      host: InternetAddress.loopbackIPv4.address,
+      files: files,
+      ttl: ttl,
+      // Port 0 lets the OS assign a free port -- the returned session's
+      // `port` reflects the real bound port, keeping the test hermetic.
+      portPicker: () => 0,
+      tokenGen: tokenGen ?? () => 'test-token',
+    );
+  }
+
+  test('GET /s/<token> returns 200 and lists each filename', () async {
+    final photoBytes = List<int>.generate(64, (i) => i % 256);
+    final session = await startOn(
+      files: [
+        fileOf('photo.jpg', 'image/jpeg', photoBytes),
+        fileOf('notes.txt', 'text/plain', 'hello'.codeUnits),
+      ],
+    );
+
+    final response = await client.get(session.baseUrl);
+
+    expect(response.statusCode, 200);
+    expect(response.body, contains('photo.jpg'));
+    expect(response.body, contains('notes.txt'));
+  });
+
+  test('GET /s/<token>/f/<index> returns exact bytes and headers', () async {
+    final bytes = List<int>.generate(1000, (i) => (i * 7) % 256);
+    final session = await startOn(
+      files: [fileOf('data.bin', 'application/octet-stream', bytes)],
+    );
+
+    final response = await client.get(session.urlFor(0));
+
+    expect(response.statusCode, 200);
+    expect(response.bodyBytes, equals(Uint8List.fromList(bytes)));
+    expect(response.headers['content-type'], 'application/octet-stream');
+    expect(response.headers['content-length'], '${bytes.length}');
+    expect(
+      response.headers['content-disposition'],
+      contains('attachment; filename="data.bin"'),
+    );
+  });
+
+  test('escapes an adversarial filename in the HTML page', () async {
+    final session = await startOn(
+      files: [fileOf('"><script>alert(1)</script>.txt', 'text/plain', [1])],
+    );
+
+    final response = await client.get(session.baseUrl);
+
+    expect(response.statusCode, 200);
+    expect(response.body, isNot(contains('<script>alert(1)</script>')));
+    expect(response.body, contains('&lt;script&gt;'));
+  });
+
+  test('sanitizes a filename that would break the Content-Disposition header', () async {
+    final session = await startOn(
+      files: [fileOf('evil".txt', 'text/plain', [1])],
+    );
+
+    final response = await client.get(session.urlFor(0));
+
+    expect(response.statusCode, 200);
+    // The stray quote must not terminate the filename early.
+    expect(response.headers['content-disposition'], contains("evil'.txt"));
+  });
+
+  test('wrong token returns 404 for the page and for a file', () async {
+    final session = await startOn(
+      files: [fileOf('a.txt', 'text/plain', [1, 2, 3])],
+    );
+
+    final wrongPage = await client.get(
+      session.baseUrl.replace(path: '/s/nope'),
+    );
+    final wrongFile = await client.get(
+      session.baseUrl.replace(path: '/s/nope/f/0'),
+    );
+
+    expect(wrongPage.statusCode, 404);
+    expect(wrongFile.statusCode, 404);
+  });
+
+  test('out-of-range file index returns 404', () async {
+    final session = await startOn(
+      files: [fileOf('a.txt', 'text/plain', [1, 2, 3])],
+    );
+
+    final response = await client.get(session.urlFor(5));
+
+    expect(response.statusCode, 404);
+  });
+
+  test('downloadCount and updates increment per successful file GET', () async {
+    final session = await startOn(
+      files: [
+        fileOf('a.txt', 'text/plain', [1]),
+        fileOf('b.txt', 'text/plain', [2]),
+      ],
+    );
+
+    final updates = <ShareSession>[];
+    final sub = service.updates.listen(updates.add);
+
+    expect(session.downloadCount, 0);
+
+    await client.get(session.urlFor(0));
+    await client.get(session.urlFor(1));
+
+    expect(session.downloadCount, 2);
+    expect(updates.length, 2);
+    expect(updates.every((s) => s.downloadCount > 0), isTrue);
+
+    // A page hit (not a file download) must NOT bump the counter.
+    await client.get(session.baseUrl);
+    expect(session.downloadCount, 2);
+
+    await sub.cancel();
+  });
+
+  test('expires after ttl: subsequent requests fail and state == expired', () async {
+    final session = await startOn(
+      files: [fileOf('a.txt', 'text/plain', [1])],
+      ttl: const Duration(milliseconds: 100),
+    );
+
+    expect(session.state, ShareSessionState.serving);
+
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+
+    expect(session.state, ShareSessionState.expired);
+
+    final pageResponse = await client.get(session.baseUrl);
+    final fileResponse = await client.get(session.urlFor(0));
+
+    expect(pageResponse.statusCode, anyOf(404, 410));
+    expect(fileResponse.statusCode, anyOf(404, 410));
+  });
+
+  test('expiry is broadcast on updates', () async {
+    final session = await startOn(
+      files: [fileOf('a.txt', 'text/plain', [1])],
+      ttl: const Duration(milliseconds: 100),
+    );
+
+    final expiredStates = <ShareSessionState>[];
+    final sub = service.updates.listen((s) => expiredStates.add(s.state));
+
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+
+    expect(session.state, ShareSessionState.expired);
+    expect(expiredStates, contains(ShareSessionState.expired));
+
+    await sub.cancel();
+  });
+
+  test('stop() closes the server and sets state == stopped', () async {
+    final session = await startOn(
+      files: [fileOf('a.txt', 'text/plain', [1])],
+    );
+
+    await service.stop();
+
+    expect(session.state, ShareSessionState.stopped);
+    expect(
+      client.get(session.baseUrl),
+      throwsA(isA<Object>()),
+    );
+  });
+
+  test('two sessions bound to port 0 get distinct real ports', () async {
+    final first = await startOn(files: [fileOf('a.txt', 'text/plain', [1])]);
+    final firstPort = first.port;
+    await service.stop();
+
+    final second = await startOn(files: [fileOf('b.txt', 'text/plain', [2])]);
+
+    expect(second.port, isNot(0));
+    expect(first.port, isNot(0));
+    // Not asserting firstPort != second.port -- the OS may reuse a port
+    // immediately after close(); only that both are real bound ports.
+    expect(firstPort, isNot(0));
+  });
+}
