@@ -111,11 +111,16 @@ import 'file_transfer_codec.dart';
 /// by the next successful ACK/resend cycle. The one missing piece is a
 /// trigger to *retry* after a link drop with no new chunk/ack to react to
 /// — this service listens to the additive `MeshRouter.peerConnected` (see
-/// that class) and, on reconnect to a transfer's peer: the sender resends
-/// its currently-missing chunks, and the receiver re-sends its current
-/// cumulative ACK (nudging a sender whose last view of the bitmap was
-/// stale). A re-received `FILE_OFFER` for an already in-progress (or
-/// already-terminal) `fileId` never resets its state (see [_onOffer]).
+/// that class) and, on reconnect to a transfer's peer, re-sends whatever
+/// that transfer is currently waiting on (see [_onPeerConnected]):
+/// mid-stream, the sender resends its currently-missing chunks and the
+/// receiver re-sends its current cumulative ACK; stuck in the handshake
+/// (P5 hardening, P3 review I2) — a sender still `offering` (its OFFER, or
+/// the receiver's ACCEPT, was lost) re-sends `FILE_OFFER`, and a receiver
+/// still `accepted` (its ACCEPT was lost before any chunk arrived)
+/// re-sends `FILE_ACCEPT`. A re-received `FILE_OFFER`/`FILE_ACCEPT` for an
+/// already in-progress (or already-terminal) `fileId` never resets its
+/// state (see [_onOffer], [_onAccept]).
 class FileTransferService {
   final Identity identity;
   final MeshRouter router;
@@ -293,17 +298,7 @@ class FileTransferService {
     _outgoing[_hex(fileId)] = transfer;
     _emit(transfer.progress());
 
-    await router.sendPacket(
-      type: PacketType.fileOffer,
-      recipient: to,
-      payload: encodeOffer(FileOffer(
-        fileId: fileId,
-        name: name,
-        mime: mime,
-        size: bytes.length,
-        sha256: plainSha,
-      )),
-    );
+    await _sendOffer(transfer);
 
     return _handleFor(fileId);
   }
@@ -344,17 +339,42 @@ class FileTransferService {
     }
   }
 
+  // Resume relies on `MeshRouter.peerConnected` (see class doc "Resume") to
+  // retry whichever side of the handshake/stream is stuck. Three distinct
+  // stuck states are possible depending on exactly which frame was lost
+  // right before the link dropped (P5 T2, P3 review I2):
+  //  - sender still `offering` (its FILE_OFFER was lost, or its OFFER
+  //    landed but the receiver's FILE_ACCEPT never came back) -> re-send
+  //    FILE_OFFER. `_onOffer` already treats a re-received OFFER for a
+  //    known, non-terminal `fileId` as a nudge (re-sends ACCEPT+ACK)
+  //    instead of restarting the transfer, so this is safe even if the
+  //    receiver already has the transfer and is the one who lost the ACK.
+  //  - receiver still `accepted` (it auto-accepted and sent FILE_ACCEPT,
+  //    but that ACCEPT was lost and no chunk has arrived yet, so the
+  //    sender never left `offering`) -> re-send FILE_ACCEPT, in addition
+  //    to the existing ACK nudge. `_onAccept` only acts on a FIRST accept
+  //    (it guards on `state == offering`, then flips to `transferring`),
+  //    so a redundant ACCEPT arriving after the sender is already
+  //    `transferring` is a no-op there — never restarts a live transfer.
+  //  - receiver/sender `transferring` (already covered pre-Task-2): resend
+  //    missing chunks / current cumulative ACK, unchanged.
   Future<void> _onPeerConnected(DeviceId peer) async {
     for (final t in _outgoing.values) {
-      if (t.to == peer && t.state == TransferState.transferring) {
+      if (t.to != peer) continue;
+      if (t.state == TransferState.transferring) {
         unawaited(_sendMissingChunks(t));
+      } else if (t.state == TransferState.offering) {
+        unawaited(_sendOffer(t));
       }
     }
     for (final t in _incoming.values) {
-      if (t.from == peer &&
-          (t.state == TransferState.transferring ||
-              t.state == TransferState.accepted)) {
+      if (t.from != peer) continue;
+      if (t.state == TransferState.transferring ||
+          t.state == TransferState.accepted) {
         unawaited(_sendAck(t));
+      }
+      if (t.state == TransferState.accepted) {
+        unawaited(_sendAccept(t));
       }
     }
   }
@@ -576,6 +596,25 @@ class FileTransferService {
         fileId: transfer.fileId,
         totalChunks: transfer.totalChunks,
         bitmap: bitmap,
+      )),
+    );
+  }
+
+  /// Sends (or, on reconnect, re-sends — see [_onPeerConnected]) this
+  /// transfer's `FILE_OFFER`. A re-received OFFER for an already-known,
+  /// non-terminal `fileId` is a no-op restart-wise on the receiving end
+  /// (see [_onOffer]'s `existing != null` branch), so calling this again
+  /// mid-transfer is safe.
+  Future<void> _sendOffer(_OutgoingTransfer transfer) async {
+    await router.sendPacket(
+      type: PacketType.fileOffer,
+      recipient: transfer.to,
+      payload: encodeOffer(FileOffer(
+        fileId: transfer.fileId,
+        name: transfer.name,
+        mime: transfer.mime,
+        size: transfer.totalBytes,
+        sha256: transfer.sha256,
       )),
     );
   }
