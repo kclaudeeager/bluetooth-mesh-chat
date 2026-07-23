@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:developer' as developer;
 import 'dart:typed_data';
 
@@ -72,6 +73,21 @@ bool _publicKeyEquals(Uint8List a, Uint8List b) {
 /// fully synchronous. Given contacts are re-learned from the next ANNOUNCE
 /// on reconnect, that window is acceptable for this app.
 ///
+/// ## Write-behind failures (P5 Task 4 / P2b deferred review)
+///
+/// A write-behind persist can fail (full disk, corrupted file, etc). When
+/// it does, the mirror has already been updated and stays authoritative for
+/// reads -- this class never "undoes" a mirror update because its matching
+/// disk write failed -- but the failure must not be silently swallowed,
+/// or the mirror and disk quietly diverge with no signal (data loss is only
+/// discovered, if ever, on the next app launch when the mirror re-hydrates
+/// from disk without the lost write). Every write failure is therefore
+/// both logged (as before) AND published on [writeErrors], a broadcast
+/// stream callers (the composition root / app layer) can subscribe to in
+/// order to surface a "your data may not have saved" signal to the user.
+/// [writeErrors] has no buffering (broadcast, not a queue): a failure that
+/// occurs with no current listener is still logged but not replayable.
+///
 /// ## Key-change detection + verification (spec §5, Phase 2b Task 5)
 ///
 /// `verified`/`keyChangedAt` are additive columns nobody wrote before this
@@ -96,9 +112,22 @@ class DriftContactStore implements ContactStore {
   final Map<String, Contact> _byHex = {};
   final Map<String, _VerificationMeta> _verificationByHex = {};
   Future<void> _writeChain = Future<void>.value();
+  final StreamController<Object> _writeErrorsController =
+      StreamController<Object>.broadcast();
 
   DriftContactStore(this._db, {DateTime Function()? clock})
       : _clock = clock ?? DateTime.now;
+
+  /// Broadcast stream of write-behind persist failures -- see the class doc
+  /// section "Write-behind failures". Not part of [ContactStore]: an
+  /// additive observability hook for the app layer.
+  Stream<Object> get writeErrors => _writeErrorsController.stream;
+
+  /// Releases resources held by this store (currently just [writeErrors]'s
+  /// underlying controller). Not part of [ContactStore] -- an optional
+  /// shutdown hook; safe to skip for a store that lives for the app's
+  /// lifetime.
+  Future<void> dispose() => _writeErrorsController.close();
 
   /// Hydrates the in-memory mirrors from existing rows. Must be awaited
   /// before this store is used (e.g. wired into a `MeshRouter`).
@@ -139,15 +168,19 @@ class DriftContactStore implements ContactStore {
 
   /// Schedules [op] to run after every previously-scheduled write, in the
   /// order scheduled, and returns a `Future` that completes (or errors) with
-  /// THAT specific op's own outcome. A write failure is always logged (so a
-  /// later-queued write is never silently dropped by an unhandled rejection
-  /// breaking the chain), independent of whether the caller of this method
-  /// awaits the returned `Future` or discards it.
+  /// THAT specific op's own outcome. A write failure is always logged AND
+  /// published on [writeErrors] (so a later-queued write is never silently
+  /// dropped by an unhandled rejection breaking the chain, and the failure
+  /// itself is never silently dropped either), independent of whether the
+  /// caller of this method awaits the returned `Future` or discards it.
   Future<void> _appendWrite(Future<void> Function() op) {
     final result = _writeChain.then((_) => op());
     _writeChain = result.catchError((Object e, StackTrace st) {
       developer.log('DriftContactStore write failed: $e',
           name: 'DriftContactStore', error: e, stackTrace: st);
+      if (!_writeErrorsController.isClosed) {
+        _writeErrorsController.add(e);
+      }
     });
     return result;
   }

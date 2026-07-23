@@ -2,8 +2,28 @@ import 'package:bluetooth_chat/core/identity/identity.dart';
 import 'package:bluetooth_chat/core/protocol/announce_payload.dart';
 import 'package:bluetooth_chat/data/app_database.dart';
 import 'package:bluetooth_chat/data/drift_contact_store.dart';
+import 'package:drift/drift.dart'
+    show ApplyInterceptor, QueryExecutor, QueryInterceptor;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+/// A [QueryInterceptor] that makes every write statement fail, to simulate a
+/// disk write error (full disk, corrupt file, etc.) without relying on
+/// drift's own "already closed" behavior (which, for `NativeDatabase.memory`,
+/// does not reliably reject queries issued after `close()`).
+class _ThrowingWriteInterceptor extends QueryInterceptor {
+  @override
+  Future<int> runInsert(
+      QueryExecutor executor, String statement, List<Object?> args) {
+    throw Exception('simulated disk write failure (insert)');
+  }
+
+  @override
+  Future<int> runUpdate(
+      QueryExecutor executor, String statement, List<Object?> args) {
+    throw Exception('simulated disk write failure (update)');
+  }
+}
 
 Future<AnnouncePayload> payloadFor(Identity id) async => AnnouncePayload(
       ed25519PublicKey: await id.ed25519PublicBytes,
@@ -239,6 +259,66 @@ void main() {
       final ghost = await (await Identity.generate(displayName: 'G')).deviceId;
       final verification = await store.watchVerification(ghost).first;
       expect(verification, isNull);
+    });
+  });
+
+  // --- Write-behind error surfacing (P5 Task 4 / P2b deferred) ---
+
+  group('write-behind error surfacing', () {
+    test(
+        'a failed persist is observable on writeErrors while the mirror '
+        'stays authoritative for reads', () async {
+      final throwingDb = AppDatabase(
+          NativeDatabase.memory().interceptWith(_ThrowingWriteInterceptor()));
+      final store = DriftContactStore(throwingDb);
+      await store.init();
+      final alice = await Identity.generate(displayName: 'Alice');
+      final aliceId = await alice.deviceId;
+
+      final errors = <Object>[];
+      final sub = store.writeErrors.listen(errors.add);
+
+      store.upsertFromAnnounce(aliceId, await payloadFor(alice));
+      await store.flush(); // the write-behind ran (and failed) by now
+      // writeErrors is a plain (non-sync) broadcast stream, so delivery to
+      // the listener is scheduled a microtask after the write settles --
+      // let that queue drain before asserting.
+      await pumpEventQueue();
+
+      expect(errors, isNotEmpty,
+          reason: 'a failed write-behind write must be observable, not '
+              'silently dropped');
+      // The in-memory mirror is still authoritative for reads even though
+      // the disk write failed -- a failed persist must not corrupt reads.
+      expect(store.byId(aliceId)!.displayName, 'Alice');
+
+      await sub.cancel();
+      await throwingDb.close();
+    });
+
+    test('setVerified failures are also observable on writeErrors', () async {
+      final throwingDb = AppDatabase(
+          NativeDatabase.memory().interceptWith(_ThrowingWriteInterceptor()));
+      final store = DriftContactStore(throwingDb);
+      await store.init();
+      final alice = await Identity.generate(displayName: 'Alice');
+      final aliceId = await alice.deviceId;
+
+      final errors = <Object>[];
+      final sub = store.writeErrors.listen(errors.add);
+
+      store.upsertFromAnnounce(aliceId, await payloadFor(alice));
+      // setVerified's own write also fails; the returned Future rejects too
+      // (existing behavior), but that must not prevent the error from also
+      // reaching writeErrors.
+      await store.setVerified(aliceId, true).catchError((_) {});
+      await store.flush();
+      await pumpEventQueue();
+
+      expect(errors.length, greaterThanOrEqualTo(2));
+
+      await sub.cancel();
+      await throwingDb.close();
     });
   });
 }

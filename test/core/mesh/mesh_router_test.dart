@@ -2,6 +2,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:bluetooth_chat/core/identity/device_id.dart';
 import 'package:bluetooth_chat/core/identity/identity.dart';
+import 'package:bluetooth_chat/core/protocol/announce_payload.dart';
 import 'package:bluetooth_chat/core/protocol/packet.dart';
 import 'package:bluetooth_chat/core/protocol/packet_builder.dart';
 import 'package:bluetooth_chat/core/protocol/packet_codec.dart';
@@ -302,6 +303,57 @@ void main() {
     );
     await settle(40);
     expect(b.delivered.single.payload, big);
+  });
+
+  test(
+      'ttl re-inflation forgery: an on-path relay resetting a relayed '
+      "announce's ttl to maxTtl does NOT make the recipient believe the "
+      'original (multi-hop-away) sender is a direct one-hop peer', () async {
+    final net = InMemoryNetwork();
+    final s = await Node.create(net, 'S');
+    final m = await Node.create(net, 'M');
+    final b = await Node.create(net, 'B');
+    net.link('S', 'M');
+    net.link('M', 'B');
+    await settle();
+
+    final sId = await s.identity.deviceId;
+    final mId = await m.identity.deviceId;
+    // Sanity: the honest exchange already mapped M — not S — as B's real
+    // one-hop neighbor on link 'M' (and S as M's one-hop neighbor on 'S').
+    expect(b.router.directPeers['M'], mId);
+    expect(m.router.directPeers['S'], sId);
+
+    // S's real, validly-signed ANNOUNCE, as it would look after genuinely
+    // traveling one hop (M relays it to B with ttl decremented by one, per
+    // `_maybeRelay`).
+    final genuineFromS = await PacketBuilder(s.identity).build(
+      type: PacketType.announce,
+      recipient: DeviceId.broadcast,
+      payload: AnnouncePayload(
+        ed25519PublicKey: await s.identity.ed25519PublicBytes,
+        x25519PublicKey: await s.identity.x25519PublicBytes,
+        displayName: s.identity.displayName,
+      ).encode(),
+    );
+    final asRelayedByM =
+        genuineFromS.copyWith(ttl: genuineFromS.ttl - 1);
+
+    // M — a real, already-established direct peer of B — forges freshness
+    // by resetting the ttl back to maxTtl before injecting the packet onto
+    // its own live link to B, impersonating a fresh, unrelayed announce
+    // straight from S. ttl is NOT covered by the signature (see
+    // `PacketCodec.signingBytes`), so the signature stays valid even though
+    // the ttl byte was tampered with in transit.
+    final forged = asRelayedByM.copyWith(ttl: b.router.maxTtl);
+    final frame =
+        LinkFramer().frame(const PacketCodec().encode(forged), 512).single;
+    await net.node('M').send('B', frame);
+    await settle();
+
+    // B must still believe M — never S — is its one-hop neighbor.
+    expect(b.router.directPeers['M'], mId);
+    expect(b.router.directPeers.containsValue(sId), isFalse);
   });
 
   test('completed packets are still rate-limited per peer', () async {

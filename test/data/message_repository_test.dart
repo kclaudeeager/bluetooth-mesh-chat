@@ -181,6 +181,75 @@ void main() {
     });
   });
 
+  // --- appendIncoming createdAt clamping (anti top-of-list pinning,
+  // P5 Task 4 / P2b deferred review): a sender's claimed createdAt must
+  // never be trusted past the local receive clock, or a malicious/buggy
+  // sender could pin their conversation to the top of the chat list
+  // forever (watchConversations orders by MAX(createdAt)). ---
+  group('appendIncoming createdAt clamping', () {
+    test(
+        'a far-future sender createdAt is clamped to local receive time and '
+        'does not permanently pin the conversation to the top', () async {
+      var now = DateTime.utc(2026, 1, 1).millisecondsSinceEpoch;
+      final repo = MessageRepository(db, clock: () => now);
+      final convo = await repo.ensureDm(bob);
+
+      final farFuture =
+          now + const Duration(days: 3650).inMilliseconds; // ~10 years out
+      final spoofed = await repo.appendIncoming(
+        messageId: 'spoofed-future',
+        conversationId: convo.id,
+        senderId: bob.hex,
+        kind: 'text',
+        body: 'pin me to the top forever',
+        createdAt: farFuture,
+      );
+      expect(spoofed, isNotNull);
+      expect(spoofed!.createdAt, lessThanOrEqualTo(now),
+          reason: 'stored ordering timestamp must be clamped to the local '
+              'receive clock, never the sender-claimed future time');
+      expect(spoofed.createdAt, isNot(farFuture));
+
+      // Time genuinely advances and an honest, later message arrives.
+      now += 10000;
+      final genuine = await repo.appendIncoming(
+        messageId: 'genuine-newer',
+        conversationId: convo.id,
+        senderId: bob.hex,
+        kind: 'text',
+        body: 'a real later message',
+        createdAt: now,
+      );
+      expect(genuine, isNotNull);
+
+      final rows = await repo.watchConversation(convo.id).first;
+      // Ascending by createdAt: the genuinely later message sorts last, not
+      // the earlier spoofed one -- i.e. the spoof did NOT stay pinned above
+      // a real subsequent message.
+      expect(rows.last.id, 'genuine-newer');
+    });
+
+    test('a normal past createdAt keeps its own time (not forced to the '
+        'local clock)', () async {
+      final now = DateTime.utc(2026, 1, 1).millisecondsSinceEpoch;
+      final repo = MessageRepository(db, clock: () => now);
+      final convo = await repo.ensureDm(bob);
+
+      final past = now - 5000;
+      final msg = await repo.appendIncoming(
+        messageId: 'normal-past',
+        conversationId: convo.id,
+        senderId: bob.hex,
+        kind: 'text',
+        body: 'hi',
+        createdAt: past,
+      );
+
+      expect(msg, isNotNull);
+      expect(msg!.createdAt, past);
+    });
+  });
+
   group('watchConversation', () {
     test('emits the current list and re-emits after an insert, ordered by '
         'createdAt ascending', () async {

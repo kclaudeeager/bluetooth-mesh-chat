@@ -3,11 +3,31 @@ import 'dart:typed_data';
 import 'package:bluetooth_chat/core/identity/device_id.dart';
 import 'package:bluetooth_chat/data/app_database.dart';
 import 'package:bluetooth_chat/data/drift_forward_queue.dart';
+import 'package:drift/drift.dart'
+    show ApplyInterceptor, QueryExecutor, QueryInterceptor;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 Uint8List blob(int size, int fill) =>
     Uint8List.fromList(List.filled(size, fill));
+
+/// A [QueryInterceptor] that makes every write statement fail, to simulate a
+/// disk write error without relying on drift's own "already closed"
+/// behavior (which, for `NativeDatabase.memory`, does not reliably reject
+/// queries issued after `close()`).
+class _ThrowingWriteInterceptor extends QueryInterceptor {
+  @override
+  Future<int> runInsert(
+      QueryExecutor executor, String statement, List<Object?> args) {
+    throw Exception('simulated disk write failure (insert)');
+  }
+
+  @override
+  Future<int> runDelete(
+      QueryExecutor executor, String statement, List<Object?> args) {
+    throw Exception('simulated disk write failure (delete)');
+  }
+}
 
 void main() {
   late AppDatabase db;
@@ -112,5 +132,36 @@ void main() {
 
     rows = await db.select(db.forwardQueueRows).get();
     expect(rows, isEmpty);
+  });
+
+  // --- Write-behind error surfacing (P5 Task 4 / P2b deferred) ---
+
+  group('write-behind error surfacing', () {
+    test(
+        'a failed persist is observable on writeErrors while the mirror '
+        'stays authoritative for reads', () async {
+      final throwingDb = AppDatabase(
+          NativeDatabase.memory().interceptWith(_ThrowingWriteInterceptor()));
+      final q = DriftForwardQueue(throwingDb);
+      await q.init();
+
+      final errors = <Object>[];
+      final sub = q.writeErrors.listen(errors.add);
+
+      q.enqueue(carol, blob(3, 1));
+      await q.flush(); // the write-behind ran (and failed) by now
+      await pumpEventQueue();
+
+      expect(errors, isNotEmpty,
+          reason: 'a failed write-behind write must be observable, not '
+              'silently dropped');
+      // The mirror is still authoritative for reads even though the disk
+      // write failed.
+      expect(q.totalBytes, 3);
+      expect(q.takeFor(carol).single, equals(blob(3, 1)));
+
+      await sub.cancel();
+      await throwingDb.close();
+    });
   });
 }

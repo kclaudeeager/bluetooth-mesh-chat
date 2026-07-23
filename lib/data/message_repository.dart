@@ -132,6 +132,18 @@ class MessageRepository {
   /// Inserts an incoming message under the GIVEN [messageId] (from the wire
   /// packet, not generated here) with status `'received'`.
   ///
+  /// [createdAt] is the sender's claimed timestamp (from the wire packet)
+  /// -- UNTRUSTED. Because [watchConversations] orders conversations by
+  /// `MAX(createdAt)`, storing it verbatim would let a malicious or buggy
+  /// sender put a far-future `createdAt` in an incoming message and pin
+  /// their conversation to the top of the recipient's chat list forever.
+  /// To prevent that, the stored/ordering timestamp is clamped to
+  /// `min(createdAt, _clock())`: a sender can only make their message look
+  /// OLDER than it really is (which is harmless — it just sorts lower than
+  /// it "should"), never newer than the moment this device actually
+  /// received it. A normal, honest (past or present) `createdAt` is stored
+  /// unchanged.
+  ///
   /// Returns `null` and writes nothing if [messageId] already exists — see
   /// the class doc for why this is atomic and race-safe.
   Future<Message?> appendIncoming({
@@ -143,6 +155,8 @@ class MessageRepository {
     String? fileId,
     required int createdAt,
   }) {
+    final localNow = _clock();
+    final storedCreatedAt = createdAt < localNow ? createdAt : localNow;
     return _db.into(_db.messages).insertReturningOrNull(
           MessagesCompanion.insert(
             id: messageId,
@@ -152,7 +166,7 @@ class MessageRepository {
             body: Value(body),
             fileId: Value(fileId),
             status: 'received',
-            createdAt: createdAt,
+            createdAt: storedCreatedAt,
           ),
           mode: InsertMode.insertOrIgnore,
         );

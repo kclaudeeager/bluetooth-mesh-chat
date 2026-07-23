@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:developer' as developer;
 
 import 'package:drift/drift.dart';
@@ -46,6 +47,14 @@ String _newPacketId() {
 ///   delivered DM survives an app restart.
 /// - [flush] awaits the write chain — a test/shutdown hook (not part of the
 ///   [ForwardQueue] interface) to prove persistence actually completed.
+///
+/// ## Write-behind failures (P5 Task 4 / P2b deferred review)
+///
+/// See the matching section in `drift_contact_store.dart`'s class doc: a
+/// failed write-behind persist here is likewise never silently dropped. The
+/// mirror stays authoritative for reads (it isn't rolled back just because
+/// the disk write failed), but the failure is logged AND published on
+/// [writeErrors] so the app layer can detect a mirror/disk divergence.
 class DriftForwardQueue implements ForwardQueue {
   final AppDatabase _db;
   final Duration expiry;
@@ -53,6 +62,8 @@ class DriftForwardQueue implements ForwardQueue {
   final DateTime Function() _clock;
   final List<_Entry> _entries = [];
   Future<void> _writeChain = Future<void>.value();
+  final StreamController<Object> _writeErrorsController =
+      StreamController<Object>.broadcast();
 
   DriftForwardQueue(
     this._db, {
@@ -60,6 +71,17 @@ class DriftForwardQueue implements ForwardQueue {
     this.maxBytes = 50 * 1024 * 1024,
     DateTime Function()? clock,
   }) : _clock = clock ?? DateTime.now;
+
+  /// Broadcast stream of write-behind persist failures -- see the class doc
+  /// section "Write-behind failures". Not part of [ForwardQueue]: an
+  /// additive observability hook for the app layer.
+  Stream<Object> get writeErrors => _writeErrorsController.stream;
+
+  /// Releases resources held by this queue (currently just [writeErrors]'s
+  /// underlying controller). Not part of [ForwardQueue] -- an optional
+  /// shutdown hook; safe to skip for a queue that lives for the app's
+  /// lifetime.
+  Future<void> dispose() => _writeErrorsController.close();
 
   /// Hydrates the in-memory mirror from existing rows. Must be awaited
   /// before this store is used (e.g. wired into a `MeshRouter`).
@@ -88,6 +110,9 @@ class DriftForwardQueue implements ForwardQueue {
     _writeChain = _writeChain.then((_) => op()).catchError((Object e, StackTrace st) {
       developer.log('DriftForwardQueue write failed: $e',
           name: 'DriftForwardQueue', error: e, stackTrace: st);
+      if (!_writeErrorsController.isClosed) {
+        _writeErrorsController.add(e);
+      }
     });
   }
 
