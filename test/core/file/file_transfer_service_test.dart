@@ -292,6 +292,119 @@ void main() {
       expect(sentAfterReconnect, greaterThan(0));
       expect(sentAfterReconnect, lessThanOrEqualTo(9));
     });
+
+    test('the OFFER is delivered but the ACCEPT is dropped: the sender is '
+        'stuck offering and the receiver stuck accepted; reconnecting must '
+        'resend the handshake (not just the ACK nudge) so the transfer '
+        'still completes (P5 T2 / P3 review I2)', () async {
+      final net = InMemoryNetwork();
+      final a =
+          await FileNode.create(net, 'A', chunkSize: 80, ackEveryChunks: 1000);
+      ReceivedFile? received;
+      final b = await FileNode.create(net, 'B',
+          chunkSize: 80,
+          ackEveryChunks: 1000,
+          onFileReceived: (f) => received = f);
+
+      net.link('A', 'B');
+      await settle();
+
+      final bId = await b.id;
+      final bytes = _bytesOf(300, seed: 31); // -> ciphertext 360B -> 5 chunks
+
+      // Drop every B->A frame from now on: A's OFFER (A->B) still lands, so
+      // B auto-accepts and tries to reply with FILE_ACCEPT -- but that
+      // reply (B->A) never arrives.
+      net.dropAfter('B', 'A', 0);
+
+      final handle = await a.fts.sendFile(
+        to: bId,
+        name: 'stuck-accept.bin',
+        mime: 'application/octet-stream',
+        bytes: bytes,
+      );
+      await settle();
+
+      // B saw the offer and moved past `offering` (its own state starts at
+      // `accepted`, see `_IncomingTransfer`) -- but its ACCEPT never
+      // reached A, which is stuck `offering` with zero chunks sent.
+      expect(b.fts.progressOf(handle.fileId)?.state, TransferState.accepted);
+      expect(a.fts.progressOf(handle.fileId)?.state, TransferState.offering);
+
+      // The link drops for real -- nothing outstanding can be delivered.
+      net.unlink('A', 'B');
+      await settle();
+      expect(a.fts.progressOf(handle.fileId)?.state, TransferState.offering);
+
+      // Reconnect: clear the drop and re-link, firing peerConnected both
+      // ways. Bounded settle rounds only (no open-ended real-timer wait) --
+      // if the handshake is never re-sent this simply stays stuck, which we
+      // assert against directly rather than actually hanging the test.
+      net.clearDrop('B', 'A');
+      net.link('A', 'B');
+      await settle(40);
+
+      final aDone = a.fts.progressOf(handle.fileId)!;
+      final bDone = b.fts.progressOf(handle.fileId)!;
+      expect(aDone.state, TransferState.complete);
+      expect(bDone.state, TransferState.complete);
+      expect(received, isNotNull);
+      expect(received!.bytes, equals(bytes));
+    });
+
+    test('the very first OFFER never arrives at all: B has no transfer yet; '
+        'reconnecting must make the sender re-send FILE_OFFER so the '
+        'transfer starts (and completes) instead of never happening '
+        '(P5 T2 / P3 review I2)', () async {
+      final net = InMemoryNetwork();
+      final a =
+          await FileNode.create(net, 'A', chunkSize: 80, ackEveryChunks: 1000);
+      ReceivedFile? received;
+      final b = await FileNode.create(net, 'B',
+          chunkSize: 80,
+          ackEveryChunks: 1000,
+          onFileReceived: (f) => received = f);
+
+      net.link('A', 'B');
+      await settle();
+
+      final bId = await b.id;
+      final bytes = _bytesOf(300, seed: 41);
+
+      // Drop every A->B frame from now on -- the very first FILE_OFFER
+      // never arrives.
+      net.dropAfter('A', 'B', 0);
+
+      final handle = await a.fts.sendFile(
+        to: bId,
+        name: 'lost-offer.bin',
+        mime: 'application/octet-stream',
+        bytes: bytes,
+      );
+      await settle();
+
+      // A always locally transitions to `offering` once `sendFile` builds
+      // the transfer, regardless of whether the OFFER packet actually
+      // landed; B never saw anything at all.
+      expect(a.fts.progressOf(handle.fileId)?.state, TransferState.offering);
+      expect(b.fts.progressOf(handle.fileId), isNull);
+
+      net.unlink('A', 'B');
+      await settle();
+      expect(b.fts.progressOf(handle.fileId), isNull);
+
+      // Reconnect: clear the drop and re-link. Bounded settle rounds only.
+      net.clearDrop('A', 'B');
+      net.link('A', 'B');
+      await settle(40);
+
+      final aDone = a.fts.progressOf(handle.fileId)!;
+      final bDone = b.fts.progressOf(handle.fileId)!;
+      expect(aDone.state, TransferState.complete);
+      expect(bDone.state, TransferState.complete);
+      expect(received, isNotNull);
+      expect(received!.bytes, equals(bytes));
+    });
   });
 
   group('FileTransferService: relay-opaque', () {
