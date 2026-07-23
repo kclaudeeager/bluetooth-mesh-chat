@@ -11,6 +11,7 @@ import 'package:bluetooth_chat/services/identity_store.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../support/fake_secure_storage.dart';
@@ -407,6 +408,28 @@ void main() {
       final available =
           await container.read(bluetoothAvailableProvider.future);
       expect(available, isFalse);
+    });
+  });
+
+  group('secureStorageProvider hardening (P6 Task 2)', () {
+    test(
+        'the REAL (non-overridden) secureStorageProvider constructs '
+        'FlutterSecureStorage with the hardened iOS keychain accessibility '
+        '— first_unlock_this_device: available after first unlock, never '
+        'synced to iCloud, never restorable to another device', () {
+      // Deliberately does NOT use _buildContainer (which overrides
+      // secureStorageProvider with FakeSecureStorage) — this is the one
+      // test in the suite that reads the provider's real production value.
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+
+      final storage = container.read(secureStorageProvider);
+
+      expect(
+        storage.iOptions.accessibility,
+        KeychainAccessibility.first_unlock_this_device,
+      );
+      expect(storage.iOptions.synchronizable, isFalse);
     });
   });
 }
