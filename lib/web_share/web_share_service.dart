@@ -6,6 +6,7 @@ import 'package:shelf/shelf.dart' as shelf;
 import 'package:shelf/shelf_io.dart' as shelf_io;
 
 import '../core/crypto/random_bytes.dart';
+import 'download_page.dart';
 import 'share_session.dart';
 
 /// Runs a temporary, token-scoped HTTP file server (via `package:shelf`) so a
@@ -119,7 +120,7 @@ class WebShareService {
 
     if (segments.length == 2) {
       return shelf.Response.ok(
-        _renderPage(session),
+        buildDownloadPageHtml(files: session.files, token: session.token),
         headers: {'content-type': 'text/html; charset=utf-8'},
       );
     }
@@ -144,36 +145,6 @@ class WebShareService {
 
     return shelf.Response.notFound('Not found');
   }
-
-  String _renderPage(ShareSession session) {
-    final items = StringBuffer();
-    for (var i = 0; i < session.files.length; i++) {
-      final file = session.files[i];
-      items.writeln(
-        '<li><a href="${_escapeHtml(session.urlFor(i).path)}">'
-        '${_escapeHtml(file.name)}</a> (${file.size} bytes)</li>',
-      );
-    }
-    return '''
-<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Shared files</title>
-<style>
-body { font-family: sans-serif; margin: 2rem; }
-li { margin-bottom: 0.75rem; }
-</style>
-</head>
-<body>
-<h1>Shared files</h1>
-<ul>
-$items</ul>
-</body>
-</html>
-''';
-  }
 }
 
 String _defaultTokenGen() {
@@ -192,15 +163,4 @@ String _sanitizeHeaderValue(String value) {
       .replaceAll('"', "'")
       .replaceAll('\r', '')
       .replaceAll('\n', '');
-}
-
-/// Minimal HTML escaping so a filename like `"><script>` can't break out of
-/// the page markup.
-String _escapeHtml(String value) {
-  return value
-      .replaceAll('&', '&amp;')
-      .replaceAll('<', '&lt;')
-      .replaceAll('>', '&gt;')
-      .replaceAll('"', '&quot;')
-      .replaceAll("'", '&#39;');
 }
