@@ -3,6 +3,15 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:bluetooth_chat/core/identity/device_id.dart';
 
 void main() {
+  test('length is 16 bytes (128-bit fingerprint, P6 hardening: an 8-byte/'
+      '64-bit routing id is grindable)', () {
+    expect(DeviceId.length, 16);
+  });
+
+  test('broadcast is 16 bytes (128-bit)', () {
+    expect(DeviceId.broadcast.bytes.length, 16);
+  });
+
   test('requires exactly 8 bytes', () {
     expect(() => DeviceId(Uint8List(7)), throwsArgumentError);
     expect(() => DeviceId(Uint8List(9)), throwsArgumentError);

@@ -10,6 +10,14 @@ void main() {
     expect(id.displayName, 'Alice');
   });
 
+  test('fresh identity deviceId is 16 bytes / 32 hex chars (128-bit, P6 '
+      'hardening)', () async {
+    final id = await Identity.generate(displayName: 'Alice');
+    final deviceId = await id.deviceId;
+    expect(deviceId.bytes.length, 16);
+    expect(deviceId.hex.length, 32);
+  });
+
   test('deviceId is first 8 bytes of SHA-256 of ed25519 public key', () async {
     final id = await Identity.generate(displayName: 'Alice');
     final pub = await id.ed25519PublicBytes;

@@ -35,6 +35,27 @@ void main() {
     expect(decoded.signature, p.signature);
   });
 
+  test('round-trips 16-byte sender/recipient ids (P6: 128-bit DeviceId '
+      'hardening)', () {
+    final p = Packet(
+      version: 1,
+      type: PacketType.message,
+      ttl: 7,
+      flags: 0,
+      messageId: Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]),
+      senderId: DeviceId.fromHex('aabbccddeeff00112233445566778899'),
+      recipientId: DeviceId.fromHex('99887766554433221100ffeeddccbbaa'),
+      timestamp: 1750000000,
+      payload: Uint8List.fromList([9, 9, 9]),
+      signature: Uint8List(64),
+    );
+    expect(p.senderId.bytes.length, 16);
+    expect(p.recipientId.bytes.length, 16);
+    final decoded = codec.decode(codec.encode(p));
+    expect(decoded.senderId, p.senderId);
+    expect(decoded.recipientId, p.recipientId);
+  });
+
   test('encoded length = 34 + payload + 64', () {
     expect(codec.encode(samplePacket()).length,
         PacketCodec.headerLength + 3 + PacketCodec.signatureLength);
