@@ -284,4 +284,73 @@ void main() {
       expect(find.byIcon(Icons.image), findsOneWidget);
     });
   });
+
+  group('opening the in-app viewer (F2 Task 2)', () {
+    testWidgets(
+        'tapping a completed image file opens MediaViewerScreen with the '
+        'file path and mime', (tester) async {
+      final dir = Directory.systemTemp.createTempSync('file_card_view_test_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      // A real 1x1 PNG on disk so Image.file decodes in the test (same
+      // bytes as media_viewer_screen_test.dart's fixture).
+      final png = File('${dir.path}/photo.png')
+        ..writeAsBytesSync(const [
+          0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00,
+          0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+          0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+          0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x62,
+          0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4,
+          0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60,
+          0x82,
+        ]);
+
+      await pump(
+        tester,
+        row: FileRow(
+          id: fileId,
+          name: 'photo.png',
+          mime: 'image/png',
+          size: 68,
+          sha256: '',
+          localPath: png.path,
+          direction: 'incoming',
+          state: 'complete',
+          bytesTransferred: 68,
+        ),
+        isMine: false,
+      );
+
+      await tester.tap(find.byKey(const Key('file-card-view-$messageId')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('media-viewer')), findsOneWidget);
+      expect(find.byKey(const Key('media-viewer-image')), findsOneWidget);
+    });
+
+    testWidgets(
+        'a completed file with an unsupported-viewer mime has no view '
+        'affordance (share only)', (tester) async {
+      await pump(
+        tester,
+        row: const FileRow(
+          id: fileId,
+          name: 'archive.zip',
+          mime: 'application/zip',
+          size: 2048,
+          sha256: '',
+          localPath: '/tmp/archive.zip',
+          direction: 'incoming',
+          state: 'complete',
+          bytesTransferred: 2048,
+        ),
+        isMine: false,
+      );
+
+      expect(
+        find.byKey(const Key('file-card-view-$messageId')),
+        findsNothing,
+      );
+      expect(find.byKey(const Key('file-card-open-$messageId')), findsOneWidget);
+    });
+  });
 }
