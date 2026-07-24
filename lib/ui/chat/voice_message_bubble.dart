@@ -74,6 +74,39 @@ class VoiceMessageBubble extends ConsumerWidget {
                   if (row == null || row.localPath == null) {
                     return _receiving(textColor);
                   }
+                  if (isMine && (row.state == 'failed' || row.state == 'cancelled')) {
+                    return Row(
+                      key: Key('voice-failed-${message.id}'),
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.error_outline, size: 18, color: textColor),
+                        const SizedBox(width: 8),
+                        Text(
+                          row.state == 'cancelled'
+                              ? 'Cancelled'
+                              : 'Failed to send',
+                          style: TextStyle(color: textColor),
+                        ),
+                      ],
+                    );
+                  }
+                  if (isMine && row.state != 'complete') {
+                    final progress = row.size > 0
+                        ? row.bytesTransferred / row.size
+                        : null;
+                    return Row(
+                      key: Key('voice-progress-${message.id}'),
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.mic, size: 18, color: textColor),
+                        const SizedBox(width: 8),
+                        SizedBox(
+                          width: 96,
+                          child: LinearProgressIndicator(value: progress),
+                        ),
+                      ],
+                    );
+                  }
                   return _Player(
                     path: row.localPath!,
                     messageId: message.id,

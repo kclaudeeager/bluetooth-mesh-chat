@@ -64,14 +64,15 @@ void main() {
     String? localPath,
     String state = 'complete',
     String direction = 'incoming',
-    int bytesTransferred = 2048,
+    int bytesTransferred = 0,
+    int size = 100,
     int? durationMs,
   }) {
     return FileRow(
       id: fileId,
       name: 'voice-123.m4a',
       mime: 'audio/mp4',
-      size: 2048,
+      size: size,
       sha256: '',
       localPath: localPath,
       direction: direction,
@@ -237,6 +238,63 @@ void main() {
     expect(player.probeDurationCallCount, 1);
     expect(persistedFileId, fileId);
     expect(persistedMs, 8000);
+  });
+
+  testWidgets(
+      'an outgoing note mid-transfer shows a progress bar, not the player',
+      (tester) async {
+    await pump(
+      tester,
+      row: audioRow(
+        localPath: '/tmp/v.m4a',
+        state: 'transferring',
+        bytesTransferred: 40,
+        size: 100,
+        durationMs: 5000,
+      ),
+      player: FakeVoicePlayer(),
+      isMine: true,
+    );
+
+    expect(find.byKey(const Key('voice-progress-$messageId')), findsOneWidget);
+    expect(find.byKey(const Key('voice-play-$messageId')), findsNothing);
+    final bar = tester.widget<LinearProgressIndicator>(
+      find.descendant(
+        of: find.byKey(const Key('voice-progress-$messageId')),
+        matching: find.byType(LinearProgressIndicator),
+      ),
+    );
+    expect(bar.value, closeTo(0.4, 0.001));
+  });
+
+  testWidgets('a failed outgoing note shows the failed state', (tester) async {
+    await pump(
+      tester,
+      row: audioRow(
+        localPath: '/tmp/v.m4a',
+        state: 'failed',
+        durationMs: 5000,
+      ),
+      player: FakeVoicePlayer(),
+      isMine: true,
+    );
+
+    expect(find.byKey(const Key('voice-failed-$messageId')), findsOneWidget);
+    expect(find.byKey(const Key('voice-play-$messageId')), findsNothing);
+  });
+
+  testWidgets(
+      'an INCOMING complete note still shows the player (progress states '
+      'only apply to outgoing)', (tester) async {
+    await pump(
+      tester,
+      row: audioRow(localPath: '/tmp/v.m4a', state: 'complete',
+          durationMs: 5000),
+      player: FakeVoicePlayer(),
+      isMine: false,
+    );
+
+    expect(find.byKey(const Key('voice-play-$messageId')), findsOneWidget);
   });
 
   test('voiceDurationProbeProvider probes and persists durationMs', () async {
