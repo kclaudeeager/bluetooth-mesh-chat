@@ -123,6 +123,12 @@ class Files extends Table {
   IntColumn get bytesTransferred =>
       integer().withDefault(const Constant(0))();
 
+  /// Duration of an audio file in milliseconds, if known. Set at send time
+  /// for outgoing voice notes (from the recording timer) and back-filled on
+  /// first playback-surface build for incoming ones (probed from the saved
+  /// file). Null for non-audio files and for audio rows not yet probed.
+  IntColumn get durationMs => integer().nullable()();
+
   @override
   Set<Column> get primaryKey => {id};
 }

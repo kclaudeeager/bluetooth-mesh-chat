@@ -14,8 +14,8 @@ void main() {
     await db.close();
   });
 
-  test('schemaVersion is 1', () {
-    expect(db.schemaVersion, 1);
+  test('schemaVersion is 2', () {
+    expect(db.schemaVersion, 2);
   });
 
   test('Contacts: BLOB round-trips as bytes, bool round-trips, nullable int can be null and non-null', () async {
@@ -134,7 +134,7 @@ void main() {
     expect(updated.status, 'delivered');
   });
 
-  test('Files: insert and read back, bytesTransferred defaults to 0', () async {
+  test('Files: insert and read back, bytesTransferred defaults to 0, durationMs is nullable', () async {
     await db.into(db.files).insert(
           FilesCompanion.insert(
             id: 'file-1',
@@ -152,8 +152,18 @@ void main() {
         .getSingle();
     expect(row.bytesTransferred, 0);
     expect(row.localPath, isNull);
+    expect(row.durationMs, isNull);
     expect(row.name, 'photo.png');
     expect(row.direction, 'incoming');
+
+    // Update durationMs to verify it can hold a value
+    await (db.update(db.files)..where((t) => t.id.equals('file-1')))
+        .write(const FilesCompanion(durationMs: Value(5000)));
+
+    final updated = await (db.select(db.files)
+          ..where((t) => t.id.equals('file-1')))
+        .getSingle();
+    expect(updated.durationMs, 5000);
   });
 
   test('ForwardQueueRows: BLOB round-trips as bytes', () async {
