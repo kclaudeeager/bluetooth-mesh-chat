@@ -3,6 +3,18 @@ import 'dart:typed_data';
 
 import 'package:record/record.dart';
 
+/// A finished recording: its [bytes] plus the recorder-managed temp [path]
+/// the audio still lives at. The file is deliberately KEPT after `stop()`
+/// so the send-preview UI (`_ChatInputRow`) can play it back before the
+/// user decides to send or discard; whoever consumes this is responsible
+/// for calling [VoiceRecorder.deleteFile] on [path] when done with it.
+class RecordedVoice {
+  const RecordedVoice({required this.bytes, required this.path});
+
+  final Uint8List bytes;
+  final String path;
+}
+
 /// Injectable interface over an audio-recording engine, so the mic
 /// recording UI (`_ChatInputRow` in `lib/ui/chat/chat_screen.dart`) and its
 /// widget tests depend on this abstraction rather than the real `record`
@@ -24,9 +36,15 @@ abstract class VoiceRecorder {
   /// Starts recording to a recorder-managed temp file (m4a/AAC).
   Future<void> start();
 
-  /// Stops the current recording and returns its bytes (read back from the
-  /// recorder's own file), or `null` if nothing was recording.
-  Future<Uint8List?> stop();
+  /// Stops the current recording and returns its bytes plus the temp file
+  /// path (kept on disk for preview playback -- see [RecordedVoice]), or
+  /// `null` if nothing was recording.
+  Future<RecordedVoice?> stop();
+
+  /// Best-effort delete of a temp file previously returned by [stop].
+  /// Never throws -- leaking one stray temp file is better than surfacing
+  /// a cleanup failure to the UI.
+  Future<void> deleteFile(String path);
 
   /// Stops and discards the current recording -- no file is left behind.
   Future<void> cancel();
@@ -61,25 +79,26 @@ class RecordVoiceRecorder implements VoiceRecorder {
   }
 
   @override
-  Future<Uint8List?> stop() async {
+  Future<RecordedVoice?> stop() async {
     final path = await _recorder.stop();
     _path = null;
     if (path == null) return null;
     final file = File(path);
     if (!await file.exists()) return null;
     final bytes = await file.readAsBytes();
-    // Best-effort cleanup of the recorder-managed temp file -- it's already
-    // been read into [bytes] above (and persisted separately via
-    // `ChatService.sendFileDm`'s own `FileStorage.saveBytes`, if sent), so
-    // nothing else needs this temp copy; a failed delete must not break
-    // stop() itself.
+    // The temp file is intentionally NOT deleted here (unlike the pre-
+    // preview-UX behavior): the preview player needs it. The UI calls
+    // deleteFile() once the note is sent or discarded.
+    return RecordedVoice(bytes: bytes, path: path);
+  }
+
+  @override
+  Future<void> deleteFile(String path) async {
     try {
-      await file.delete();
+      await File(path).delete();
     } catch (_) {
-      // Ignore -- leaking one stray temp file on a delete failure is far
-      // better than throwing out of stop() after already having the bytes.
+      // Ignore -- see doc.
     }
-    return bytes;
   }
 
   @override

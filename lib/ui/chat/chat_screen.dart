@@ -375,10 +375,10 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
     _timer = null;
 
     final recorder = ref.read(voiceRecorderProvider);
-    final bytes = await recorder.stop();
+    final recorded = await recorder.stop();
     _activeRecorder = null;
     if (mounted) setState(() => _recording = false);
-    if (peerId == null || bytes == null) return;
+    if (peerId == null || recorded == null) return;
 
     try {
       final chatService = await ref.read(chatServiceProvider.future);
@@ -386,7 +386,7 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
         to: peerId,
         name: 'voice-${DateTime.now().millisecondsSinceEpoch}.m4a',
         mime: 'audio/mp4',
-        bytes: bytes,
+        bytes: recorded.bytes,
       );
     } catch (_) {
       // Mirrors _ChatScreenState._attach's posture: a failure dispatching
@@ -394,6 +394,10 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
       // before sendFileDm's own message row is created; a failure inside
       // sendFileDm itself still leaves a message row the (voice) file
       // card's failed state will reflect.
+    } finally {
+      // stop() now keeps the temp file for the (upcoming) preview UX; with
+      // no preview yet, clean it up as soon as the send is dispatched.
+      unawaited(recorder.deleteFile(recorded.path));
     }
   }
 
