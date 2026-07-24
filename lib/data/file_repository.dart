@@ -8,7 +8,7 @@ import 'app_database.dart';
 /// `insertOnConflictUpdate` for upsert, `.watch()`/`.watchSingleOrNull()` for
 /// reactive reads).
 ///
-/// ## Preserving `localPath`/`sha256` across repeated [upsert]s
+/// ## Preserving `localPath`/`sha256`/`durationMs` across repeated [upsert]s
 ///
 /// [FileTransferService.events] fires a fresh [TransferProgress] snapshot on
 /// every state/byte-count change of a transfer -- including AFTER a received
@@ -16,13 +16,14 @@ import 'app_database.dart';
 /// wiring in `lib/app/providers.dart` calls `setLocalPath` once the bytes are
 /// saved, but a late/duplicate progress event can still arrive and call
 /// [upsert] again for the same file id). [TransferProgress] itself carries no
-/// `localPath`/`sha256` field (see `lib/core/file/file_transfer_service.dart`)
-/// -- those are populated by this repository, not the transfer protocol --
-/// so a naive upsert that always writes `localPath: null`/`sha256: ''` would
-/// silently wipe out a previously-persisted value. [upsert] therefore reads
-/// the existing row first and carries its `localPath`/`sha256` forward
+/// `localPath`/`sha256`/`durationMs` fields (see
+/// `lib/core/file/file_transfer_service.dart`) -- those are populated by this
+/// repository, not the transfer protocol -- so a naive upsert that always
+/// writes `localPath: null`/`sha256: ''`/`durationMs: null` would silently
+/// wipe out previously-persisted values. [upsert] therefore reads the existing
+/// row first and carries its `localPath`/`sha256`/`durationMs` forward
 /// unchanged (read-modify-write); a brand-new row (no existing row) gets
-/// `localPath: null`, `sha256: ''` as documented.
+/// `localPath: null`, `sha256: ''`, `durationMs: null` as documented.
 class FileRepository {
   final AppDatabase _db;
 
@@ -81,6 +82,8 @@ class FileRepository {
   ///   [upsert] calls preserve it (see that method's doc).
   /// - If [upsert] already created the row (this runs second): the
   ///   `onConflict` branch fires and touches ONLY the `localPath` column
+  ///   plus, when provided, `durationMs` (via a `Value.absent()` guard so a
+  ///   duration-less call never wipes a previously-set value)
   ///   (via drift's `DoUpdate`, which — unlike `insertOnConflictUpdate` —
   ///   writes just the columns named in its callback), leaving
   ///   `state`/`bytesTransferred` exactly as the transfer listener last
