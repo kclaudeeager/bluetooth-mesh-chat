@@ -324,7 +324,9 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
   RecordedVoice? _pendingVoice;
 
   /// The recorded length of [_pendingVoice], captured from the elapsed
-  /// timer at stop time (exact -- the timer drove the recording UI).
+  /// timer at stop time (rounded to whole seconds, matching the recording
+  /// UI; the receiver probes the real file and may show a slightly
+  /// different total).
   Duration _pendingDuration = Duration.zero;
 
   /// Recorder that produced [_pendingVoice], kept for temp-file cleanup if
