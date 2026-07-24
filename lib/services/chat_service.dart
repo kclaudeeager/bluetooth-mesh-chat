@@ -219,11 +219,16 @@ class ChatService {
   /// `FileRepository.saveOutgoingCopy`'s doc for why it's safe to call this
   /// in any order relative to the composition root's
   /// `fileTransfer.events` -> `FileRepository.upsert` listener.
+  ///
+  /// [durationMs], when provided (voice notes), is persisted onto the files
+  /// row alongside the outgoing copy so the bubble can show total duration
+  /// without probing the audio file.
   Future<void> sendFileDm({
     required DeviceId to,
     required String name,
     required String mime,
     required Uint8List bytes,
+    int? durationMs,
   }) async {
     final selfId = await _self();
     final convo = await messages.ensureDm(to);
@@ -260,6 +265,7 @@ class ChatService {
         mime: mime,
         size: bytes.length,
         localPath: localPath,
+        durationMs: durationMs,
       );
     } catch (e, st) {
       developer.log(

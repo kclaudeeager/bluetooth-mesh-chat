@@ -749,6 +749,36 @@ void main() {
       // the point is it's NOT left at 'sending'.
       expect(rows.single.status, 'sent');
     });
+
+    test(
+      'sendFileDm persists durationMs on the files row when provided '
+      '(voice notes carry their recorded duration)',
+      () async {
+        final net = InMemoryNetwork();
+        final a = await ChatNode.create(net, 'A');
+        final b = await ChatNode.create(net, 'B');
+        net.link('A', 'B');
+        await settle();
+
+        final bId = await b.id;
+
+        await a.chat.sendFileDm(
+          to: bId,
+          name: 'voice-1.m4a',
+          mime: 'audio/mp4',
+          bytes: Uint8List.fromList(List.filled(32, 1)),
+          durationMs: 4700,
+        );
+        await settle(30);
+
+        final convo = await a.messages.ensureDm(bId);
+        final rows = await a.messagesIn(convo.id);
+        expect(rows, hasLength(1));
+        final aFileRow = await a.fileRepository.byId(rows.single.fileId!);
+        expect(aFileRow, isNotNull);
+        expect(aFileRow!.durationMs, 4700);
+      },
+    );
   });
 }
 

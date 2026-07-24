@@ -51,6 +51,7 @@ class _SpyChatService extends ChatService {
   String? lastFileDmName;
   String? lastFileDmMime;
   Uint8List? lastFileDmBytes;
+  int? lastFileDmDurationMs;
   int sendFileDmCallCount = 0;
 
   @override
@@ -72,12 +73,14 @@ class _SpyChatService extends ChatService {
     required String name,
     required String mime,
     required Uint8List bytes,
+    int? durationMs,
   }) async {
     sendFileDmCallCount++;
     lastFileDmTo = to;
     lastFileDmName = name;
     lastFileDmMime = mime;
     lastFileDmBytes = bytes;
+    lastFileDmDurationMs = durationMs;
   }
 }
 
