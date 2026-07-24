@@ -728,6 +728,24 @@ final fileTransferProgressProvider =
   yield* repo.watchById(id);
 }, retry: _noRetry);
 
+/// One-shot duration back-fill for an audio file that predates (or, for an
+/// incoming transfer, never had) a persisted `durationMs`: probes the saved
+/// file via [VoicePlayer.probeDuration] and persists the result through
+/// [FileRepository.setDurationMs], which the row-watching
+/// [fileTransferProgressProvider] then re-emits. Family-cached per
+/// (fileId, path), so concurrent bubble rebuilds share a single in-flight
+/// probe instead of stampeding the decoder.
+final voiceDurationProbeProvider =
+    FutureProvider.family<int?, ({String fileId, String path})>(
+        (ref, args) async {
+  final duration =
+      await ref.watch(voicePlayerProvider).probeDuration(args.path);
+  if (duration == null) return null;
+  final repo = await ref.watch(fileRepositoryProvider.future);
+  await repo.setDurationMs(args.fileId, duration.inMilliseconds);
+  return duration.inMilliseconds;
+});
+
 /// Convenience projection of [chatSystemProvider] for UI code that wants to
 /// show a non-fatal "Bluetooth unavailable — turn it on to connect"
 /// indication (Phase 2b Task 6) instead of a hard error screen when the

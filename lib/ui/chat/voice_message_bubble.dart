@@ -78,6 +78,8 @@ class VoiceMessageBubble extends ConsumerWidget {
                     path: row.localPath!,
                     messageId: message.id,
                     textColor: textColor,
+                    fileId: row.id,
+                    durationMs: row.durationMs,
                   );
                 },
               ),
@@ -112,15 +114,27 @@ class _Player extends ConsumerWidget {
     required this.path,
     required this.messageId,
     required this.textColor,
+    required this.fileId,
+    required this.durationMs,
   });
 
   final String path;
   final String messageId;
   final Color textColor;
+  final String fileId;
+  final int? durationMs;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final player = ref.watch(voicePlayerProvider);
+
+    if (durationMs == null) {
+      // Back-fill: older rows / incoming transfers have no persisted
+      // duration. The probe persists it, the watched FileRow re-emits, and
+      // this rebuilds with durationMs set. Watching (not reading) keeps the
+      // family's single-flight cache alive across rebuilds.
+      ref.watch(voiceDurationProbeProvider((fileId: fileId, path: path)));
+    }
 
     return StreamBuilder<bool>(
       stream: player.playingStream,
@@ -136,7 +150,12 @@ class _Player extends ConsumerWidget {
             final position = isActive
                 ? (posSnap.data ?? Duration.zero)
                 : Duration.zero;
-            final duration = isActive ? player.duration : null;
+            final total = durationMs != null
+                ? Duration(milliseconds: durationMs!)
+                : (isActive ? player.duration : null);
+            final label = isActive && position > Duration.zero
+                ? _formatDuration(position)
+                : _formatDuration(total ?? Duration.zero);
 
             return Row(
               mainAxisSize: MainAxisSize.min,
@@ -174,7 +193,8 @@ class _Player extends ConsumerWidget {
                 ),
                 const SizedBox(width: 8),
                 Text(
-                  _formatDuration(duration ?? position),
+                  label,
+                  key: Key('voice-duration-$messageId'),
                   style: TextStyle(color: textColor, fontSize: 12),
                 ),
               ],

@@ -34,6 +34,12 @@ class FakeVoicePlayer implements VoicePlayer {
   @override
   String? currentPath;
 
+  /// What [probeDuration] resolves to.
+  Duration? probeDurationResult;
+
+  int probeDurationCallCount = 0;
+  String? lastProbedPath;
+
   final _playingController = StreamController<bool>.broadcast();
   final _positionController = StreamController<Duration>.broadcast();
 
@@ -69,6 +75,13 @@ class FakeVoicePlayer implements VoicePlayer {
   /// Test hook: pushes a position update (the real player would emit these
   /// continuously while playing).
   void emitPosition(Duration position) => _positionController.add(position);
+
+  @override
+  Future<Duration?> probeDuration(String path) async {
+    probeDurationCallCount++;
+    lastProbedPath = path;
+    return probeDurationResult;
+  }
 
   @override
   Future<void> dispose() async {

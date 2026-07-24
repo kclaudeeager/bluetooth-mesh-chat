@@ -1,9 +1,12 @@
 import 'package:bluetooth_chat/app/providers.dart';
 import 'package:bluetooth_chat/data/app_database.dart' hide Contact;
+import 'package:bluetooth_chat/data/file_repository.dart';
 import 'package:bluetooth_chat/ui/chat/voice_message_bubble.dart';
+import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:riverpod/misc.dart' show Override;
 
 import '../support/fake_voice_player.dart';
 
@@ -32,6 +35,7 @@ void main() {
     required FileRow? row,
     required FakeVoicePlayer player,
     bool isMine = true,
+    List<Override> extraOverrides = const [],
   }) async {
     await tester.pumpWidget(
       ProviderScope(
@@ -40,6 +44,7 @@ void main() {
             fileId,
           ).overrideWith((ref) => Stream.value(row)),
           voicePlayerProvider.overrideWithValue(player),
+          ...extraOverrides,
         ],
         child: MaterialApp(
           home: Scaffold(
@@ -60,6 +65,7 @@ void main() {
     String state = 'complete',
     String direction = 'incoming',
     int bytesTransferred = 2048,
+    int? durationMs,
   }) {
     return FileRow(
       id: fileId,
@@ -71,6 +77,7 @@ void main() {
       direction: direction,
       state: state,
       bytesTransferred: bytesTransferred,
+      durationMs: durationMs,
     );
   }
 
@@ -184,5 +191,79 @@ void main() {
     // this test on an uncaught async exception.
     expect(player.playCallCount, 1);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'shows the stored total duration without the note ever being played '
+      '(the 0:00-until-played bug)', (tester) async {
+    final player = FakeVoicePlayer();
+    await pump(
+      tester,
+      row: audioRow(localPath: '/tmp/v.m4a', durationMs: 63000),
+      player: player,
+    );
+
+    expect(find.text('1:03'), findsOneWidget);
+    expect(player.playCallCount, 0);
+  });
+
+  testWidgets(
+      'null durationMs with a localPath triggers a probe that persists the '
+      'probed value', (tester) async {
+    final player = FakeVoicePlayer()
+      ..probeDurationResult = const Duration(seconds: 8);
+
+    var persistedFileId = '';
+    var persistedMs = 0;
+    await pump(
+      tester,
+      row: audioRow(localPath: '/tmp/v.m4a', durationMs: null),
+      player: player,
+      extraOverrides: [
+        voiceDurationProbeProvider(
+          (fileId: fileId, path: '/tmp/v.m4a'),
+        ).overrideWith((ref) async {
+          // Mirror the real provider body against the fake player, minus
+          // the DB: record what would be persisted.
+          final d = await player.probeDuration('/tmp/v.m4a');
+          persistedFileId = fileId;
+          persistedMs = d!.inMilliseconds;
+          return persistedMs;
+        }),
+      ],
+    );
+    await tester.pump();
+
+    expect(player.probeDurationCallCount, 1);
+    expect(persistedFileId, fileId);
+    expect(persistedMs, 8000);
+  });
+
+  test('voiceDurationProbeProvider probes and persists durationMs', () async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    final repo = FileRepository(db);
+    await repo.saveOutgoingCopy(
+      id: 'abc',
+      name: 'v.m4a',
+      mime: 'audio/mp4',
+      size: 1,
+      localPath: '/tmp/v.m4a',
+    );
+    final player = FakeVoicePlayer()
+      ..probeDurationResult = const Duration(milliseconds: 4500);
+
+    final container = ProviderContainer(overrides: [
+      voicePlayerProvider.overrideWithValue(player),
+      fileRepositoryProvider.overrideWith((ref) async => repo),
+    ]);
+    addTearDown(container.dispose);
+
+    final ms = await container.read(
+      voiceDurationProbeProvider((fileId: 'abc', path: '/tmp/v.m4a')).future,
+    );
+
+    expect(ms, 4500);
+    expect((await repo.byId('abc'))!.durationMs, 4500);
   });
 }
