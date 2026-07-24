@@ -18,6 +18,13 @@ void main() {
     });
   });
 
+  test(
+      'GUARD: video/pdf are dispatched to plugin-backed branches (never '
+      'pumped in widget tests -- device-verified)', () {
+    expect(viewerKindFor('video/mp4'), ViewerKind.video);
+    expect(viewerKindFor('application/pdf'), ViewerKind.pdf);
+  });
+
   Future<void> pump(
     WidgetTester tester, {
     required String path,

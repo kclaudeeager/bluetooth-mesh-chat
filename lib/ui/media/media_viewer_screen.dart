@@ -2,6 +2,8 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:pdfx/pdfx.dart';
+import 'package:video_player/video_player.dart';
 
 /// Which in-app viewer (if any) can render a file of a given mime type.
 enum ViewerKind { image, video, pdf, unsupported }
@@ -64,10 +66,9 @@ class MediaViewerScreen extends ConsumerWidget {
               ),
             ),
           ),
-        // Plugin-backed branches land in Task 3; until then they show the
-        // same fallback so this screen is safe for any mime.
-        ViewerKind.video || ViewerKind.pdf || ViewerKind.unsupported =>
-          _unsupported(),
+        ViewerKind.video => _VideoViewer(path: path),
+        ViewerKind.pdf => _PdfViewer(path: path),
+        ViewerKind.unsupported => _unsupported(),
       },
     );
   }
@@ -89,5 +90,121 @@ class MediaViewerScreen extends ConsumerWidget {
         ],
       ),
     );
+  }
+}
+
+/// Plays a local video file with play/pause + a position slider. Kept
+/// deliberately minimal (chat-attachment playback, not a media app).
+/// Device-verified: never constructed under `flutter test` (the dispatcher
+/// tests + FileCard routing tests only ever pump the image branch).
+class _VideoViewer extends StatefulWidget {
+  const _VideoViewer({required this.path});
+
+  final String path;
+
+  @override
+  State<_VideoViewer> createState() => _VideoViewerState();
+}
+
+class _VideoViewerState extends State<_VideoViewer> {
+  late final VideoPlayerController _controller;
+  bool _ready = false;
+  Object? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = VideoPlayerController.file(File(widget.path));
+    _controller.initialize().then((_) {
+      if (!mounted) return;
+      setState(() => _ready = true);
+      _controller.play();
+    }).catchError((Object e) {
+      if (!mounted) return;
+      setState(() => _error = e);
+    });
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_error != null) {
+      return const Center(
+        child: Text("Couldn't play this video",
+            style: TextStyle(color: Colors.white70)),
+      );
+    }
+    if (!_ready) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    return Column(
+      children: [
+        Expanded(
+          child: Center(
+            child: AspectRatio(
+              aspectRatio: _controller.value.aspectRatio,
+              child: VideoPlayer(_controller),
+            ),
+          ),
+        ),
+        VideoProgressIndicator(_controller, allowScrubbing: true),
+        SafeArea(
+          top: false,
+          child: IconButton(
+            color: Colors.white,
+            iconSize: 40,
+            icon: Icon(_controller.value.isPlaying
+                ? Icons.pause_circle_filled
+                : Icons.play_circle_fill),
+            onPressed: () {
+              setState(() {
+                _controller.value.isPlaying
+                    ? _controller.pause()
+                    : _controller.play();
+              });
+            },
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Renders a local PDF with pdfx's page view. Device-verified — see
+/// [_VideoViewer]'s note.
+class _PdfViewer extends StatefulWidget {
+  const _PdfViewer({required this.path});
+
+  final String path;
+
+  @override
+  State<_PdfViewer> createState() => _PdfViewerState();
+}
+
+class _PdfViewerState extends State<_PdfViewer> {
+  late final PdfControllerPinch _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = PdfControllerPinch(
+      document: PdfDocument.openFile(widget.path),
+    );
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PdfViewPinch(controller: _controller);
   }
 }
