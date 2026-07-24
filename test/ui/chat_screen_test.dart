@@ -21,6 +21,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../support/fake_voice_player.dart';
 import '../support/fake_voice_recorder.dart';
 import 'test_harness.dart';
 
@@ -577,8 +578,9 @@ void main() {
     });
 
     testWidgets(
-        'stop sends the recorded file via sendFileDm with an audio/* mime, '
-        'then returns to the normal input row', (tester) async {
+        'stop shows a preview (no auto-send); tapping send dispatches '
+        'sendFileDm with the recorded bytes, an audio/* mime, and the '
+        'elapsed duration in ms', (tester) async {
       final recordedBytes = Uint8List.fromList([9, 8, 7, 6, 5, 4, 3, 2, 1]);
       final fakeRecorder = FakeVoiceRecorder(stopBytes: recordedBytes);
       final spy = await _buildSpy();
@@ -592,6 +594,7 @@ void main() {
             ).overrideWith((ref) => Stream.value(const <Message>[])),
             myDeviceIdProvider.overrideWith((ref) async => myId),
             voiceRecorderProvider.overrideWithValue(fakeRecorder),
+            voicePlayerProvider.overrideWithValue(FakeVoicePlayer()),
             chatServiceProvider.overrideWith((ref) async => spy),
           ],
           child: MaterialApp(
@@ -607,23 +610,123 @@ void main() {
 
       await tester.tap(find.byKey(const Key('chat-mic-button')));
       await tester.pump();
-      await tester.pump();
+      // Let 3 timer seconds elapse so a real duration is captured.
+      await tester.pump(const Duration(seconds: 3));
 
-      // stop() returns the recorded bytes directly (the fake recorder does
-      // no disk I/O; the real one reads its own file behind the interface --
-      // see VoiceRecorder's doc), so a plain pump settles the whole
-      // stop->sendFileDm chain in the fake-async zone.
       await tester.tap(find.byKey(const Key('chat-recording-stop-button')));
       await tester.pump();
+
+      // Preview state: nothing sent yet, preview row with duration shown.
+      expect(spy.sendFileDmCallCount, 0);
+      expect(find.byKey(const Key('chat-voice-preview')), findsOneWidget);
+      expect(find.byKey(const Key('chat-voice-preview-duration')),
+          findsOneWidget);
+      expect(find.text('0:03'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('chat-voice-preview-send')));
       await tester.pump();
 
-      expect(fakeRecorder.stopCallCount, 1);
       expect(spy.sendFileDmCallCount, 1);
-      expect(spy.lastFileDmTo, peerId);
-      expect(spy.lastFileDmMime, startsWith('audio/'));
-      expect(spy.lastFileDmBytes, equals(recordedBytes));
-      expect(find.byKey(const Key('chat-input-field')), findsOneWidget);
-      expect(find.byKey(const Key('chat-recording-timer')), findsNothing);
+      expect(spy.lastFileDmBytes, recordedBytes);
+      expect(spy.lastFileDmMime, 'audio/mp4');
+      expect(spy.lastFileDmName, endsWith('.m4a'));
+      expect(spy.lastFileDmDurationMs, 3000);
+      // Preview row gone, temp file cleaned up, normal input row back.
+      expect(find.byKey(const Key('chat-voice-preview')), findsNothing);
+      expect(fakeRecorder.deleteFileCallCount, 1);
+      expect(fakeRecorder.lastDeletedPath, fakeRecorder.stopPath);
+      expect(find.byKey(const Key('chat-mic-button')), findsOneWidget);
+
+      await settleDriftWatchTeardown(tester);
+    });
+
+    testWidgets(
+        'discarding the preview deletes the temp file and sends nothing',
+        (tester) async {
+      final recordedBytes = Uint8List.fromList([9, 8, 7, 6, 5, 4, 3, 2, 1]);
+      final fakeRecorder = FakeVoiceRecorder(stopBytes: recordedBytes);
+      final spy = await _buildSpy();
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationMessagesProvider(
+              conversationId,
+            ).overrideWith((ref) => Stream.value(const <Message>[])),
+            myDeviceIdProvider.overrideWith((ref) async => myId),
+            voiceRecorderProvider.overrideWithValue(fakeRecorder),
+            voicePlayerProvider.overrideWithValue(FakeVoicePlayer()),
+            chatServiceProvider.overrideWith((ref) async => spy),
+          ],
+          child: MaterialApp(
+            home: ChatScreen(
+              conversationId: conversationId,
+              title: 'Bob',
+              peerId: peerId,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('chat-mic-button')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('chat-recording-stop-button')));
+      await tester.pump();
+
+      await tester.tap(find.byKey(const Key('chat-voice-preview-discard')));
+      await tester.pump();
+
+      expect(spy.sendFileDmCallCount, 0);
+      expect(fakeRecorder.deleteFileCallCount, 1);
+      expect(find.byKey(const Key('chat-voice-preview')), findsNothing);
+      expect(find.byKey(const Key('chat-mic-button')), findsOneWidget);
+
+      await settleDriftWatchTeardown(tester);
+    });
+
+    testWidgets(
+        'tapping play in the preview plays the kept temp file through the '
+        'voice player', (tester) async {
+      final recordedBytes = Uint8List.fromList([9, 8, 7, 6, 5, 4, 3, 2, 1]);
+      final fakeRecorder = FakeVoiceRecorder(stopBytes: recordedBytes);
+      final fakePlayer = FakeVoicePlayer();
+      final spy = await _buildSpy();
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...testOverrides(),
+            conversationMessagesProvider(
+              conversationId,
+            ).overrideWith((ref) => Stream.value(const <Message>[])),
+            myDeviceIdProvider.overrideWith((ref) async => myId),
+            voiceRecorderProvider.overrideWithValue(fakeRecorder),
+            voicePlayerProvider.overrideWithValue(fakePlayer),
+            chatServiceProvider.overrideWith((ref) async => spy),
+          ],
+          child: MaterialApp(
+            home: ChatScreen(
+              conversationId: conversationId,
+              title: 'Bob',
+              peerId: peerId,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('chat-mic-button')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('chat-recording-stop-button')));
+      await tester.pump();
+
+      await tester.tap(find.byKey(const Key('chat-voice-preview-play')));
+      await tester.pump();
+
+      expect(fakePlayer.playCallCount, 1);
+      expect(fakePlayer.lastPlayedPath, fakeRecorder.stopPath);
 
       await settleDriftWatchTeardown(tester);
     });

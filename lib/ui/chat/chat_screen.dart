@@ -319,6 +319,19 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
   /// mic keeps recording indefinitely with nothing left able to stop it.
   VoiceRecorder? _activeRecorder;
 
+  /// A finished recording awaiting the user's send/discard decision (the
+  /// preview state). Non-null exactly while the preview row is shown.
+  RecordedVoice? _pendingVoice;
+
+  /// The recorded length of [_pendingVoice], captured from the elapsed
+  /// timer at stop time (exact -- the timer drove the recording UI).
+  Duration _pendingDuration = Duration.zero;
+
+  /// Recorder that produced [_pendingVoice], kept for temp-file cleanup if
+  /// the widget is disposed while the preview is showing (same "don't read
+  /// ref during dispose" reasoning as [_activeRecorder]).
+  VoiceRecorder? _activeRecorderForCleanup;
+
   @override
   void dispose() {
     _timer?.cancel();
@@ -326,6 +339,10 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
     final recorder = _activeRecorder;
     if (_recording && recorder != null) {
       unawaited(recorder.cancel());
+    }
+    final pending = _pendingVoice;
+    if (pending != null && _activeRecorderForCleanup != null) {
+      unawaited(_activeRecorderForCleanup!.deleteFile(pending.path));
     }
     super.dispose();
   }
@@ -369,36 +386,71 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
     });
   }
 
-  Future<void> _stopAndSend() async {
-    final peerId = widget.peerId;
+  Future<void> _stopToPreview() async {
     _timer?.cancel();
     _timer = null;
 
     final recorder = ref.read(voiceRecorderProvider);
     final recorded = await recorder.stop();
     _activeRecorder = null;
-    if (mounted) setState(() => _recording = false);
-    if (peerId == null || recorded == null) return;
+    if (!mounted) {
+      // Disposed while stop() was in flight: nothing will ever show the
+      // preview, so don't leak the kept temp file.
+      if (recorded != null) unawaited(recorder.deleteFile(recorded.path));
+      return;
+    }
+    if (recorded == null) {
+      setState(() => _recording = false);
+      return;
+    }
+    _activeRecorderForCleanup = recorder;
+    setState(() {
+      _recording = false;
+      _pendingVoice = recorded;
+      _pendingDuration = _elapsed;
+    });
+  }
 
+  Future<void> _sendPendingVoice() async {
+    final peerId = widget.peerId;
+    final pending = _pendingVoice;
+    if (peerId == null || pending == null) return;
+
+    final recorder = ref.read(voiceRecorderProvider);
+    setState(() => _pendingVoice = null);
     try {
       final chatService = await ref.read(chatServiceProvider.future);
       await chatService.sendFileDm(
         to: peerId,
         name: 'voice-${DateTime.now().millisecondsSinceEpoch}.m4a',
         mime: 'audio/mp4',
-        bytes: recorded.bytes,
+        bytes: pending.bytes,
+        durationMs: _pendingDuration.inMilliseconds,
       );
     } catch (_) {
       // Mirrors _ChatScreenState._attach's posture: a failure dispatching
       // the send has no persisted row to show a status on if it happens
       // before sendFileDm's own message row is created; a failure inside
-      // sendFileDm itself still leaves a message row the (voice) file
-      // card's failed state will reflect.
+      // sendFileDm itself still leaves a message row the voice bubble's
+      // failed state will reflect.
     } finally {
-      // stop() now keeps the temp file for the (upcoming) preview UX; with
-      // no preview yet, clean it up as soon as the send is dispatched.
-      unawaited(recorder.deleteFile(recorded.path));
+      unawaited(recorder.deleteFile(pending.path));
+      _activeRecorderForCleanup = null;
     }
+  }
+
+  Future<void> _discardPendingVoice() async {
+    final pending = _pendingVoice;
+    if (pending == null) return;
+    final recorder = ref.read(voiceRecorderProvider);
+    final player = ref.read(voicePlayerProvider);
+    setState(() => _pendingVoice = null);
+    // Stop preview playback if this very file is what's playing.
+    if (player.currentPath == pending.path) {
+      unawaited(player.stop());
+    }
+    unawaited(recorder.deleteFile(pending.path));
+    _activeRecorderForCleanup = null;
   }
 
   Future<void> _cancelRecording() async {
@@ -434,8 +486,70 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
               ),
               IconButton(
                 key: const Key('chat-recording-stop-button'),
-                onPressed: _stopAndSend,
+                onPressed: _stopToPreview,
                 icon: const Icon(Icons.stop_circle),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final pending = _pendingVoice;
+    if (pending != null) {
+      final player = ref.watch(voicePlayerProvider);
+      return SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+          child: Row(
+            key: const Key('chat-voice-preview'),
+            children: [
+              IconButton(
+                key: const Key('chat-voice-preview-discard'),
+                onPressed: _discardPendingVoice,
+                icon: const Icon(Icons.delete_outline),
+              ),
+              StreamBuilder<bool>(
+                stream: player.playingStream,
+                initialData: false,
+                builder: (context, snap) {
+                  final isPlaying = player.currentPath == pending.path &&
+                      (snap.data ?? false);
+                  return IconButton(
+                    key: const Key('chat-voice-preview-play'),
+                    onPressed: () async {
+                      try {
+                        if (isPlaying) {
+                          await player.pause();
+                        } else {
+                          await player.play(pending.path);
+                        }
+                      } catch (_) {
+                        // e.g. temp file vanished -- the discard/send
+                        // buttons remain usable either way.
+                      }
+                    },
+                    icon: Icon(
+                      isPlaying
+                          ? Icons.pause_circle_filled
+                          : Icons.play_circle_fill,
+                    ),
+                  );
+                },
+              ),
+              Expanded(
+                child: Center(
+                  child: Text(
+                    _formatElapsed(_pendingDuration),
+                    key: const Key('chat-voice-preview-duration'),
+                  ),
+                ),
+              ),
+              IconButton(
+                key: const Key('chat-voice-preview-send'),
+                onPressed: _sendPendingVoice,
+                icon: const Icon(Icons.send),
               ),
             ],
           ),
