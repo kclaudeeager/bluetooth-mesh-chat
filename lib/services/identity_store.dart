@@ -57,6 +57,22 @@ class IdentityCorruptedException implements Exception {
 class IdentityStore {
   static const _identityKey = 'identity.v1';
 
+  /// Transient backup key used only during the iOS-accessibility migration in
+  /// [loadOrCreate], written under the *current* options. It exists purely so
+  /// the identity is durably present under *some* key across the non-atomic
+  /// delete-then-re-add of [_identityKey] (which cannot be a single atomic
+  /// write — see [loadOrCreate]). It is created and then deleted within one
+  /// migration, so steady state still has exactly the one [_identityKey].
+  static const _migrationKey = 'identity.v1.migrating';
+
+  /// The iOS Keychain accessibility every build BEFORE the secure-storage
+  /// hardening (P6-T2) persisted [_identityKey] under — the plugin's former
+  /// default, [KeychainAccessibility.unlocked]. Used only by
+  /// [loadOrCreate]'s one-time migration probe; see there for why.
+  static const _legacyIOptions = IOSOptions(
+    accessibility: KeychainAccessibility.unlocked,
+  );
+
   final FlutterSecureStorage _storage;
 
   IdentityStore(FlutterSecureStorage storage) : _storage = storage;
@@ -86,6 +102,58 @@ class IdentityStore {
       return _decodeBlob(blob);
     }
 
+    // Migration for iOS devices upgrading across the secure-storage
+    // hardening (P6-T2). That change moved this item's Keychain
+    // accessibility from the plugin default (`unlocked`) to
+    // `first_unlock_this_device`. On iOS, `kSecAttrAccessible` is part of
+    // the Keychain *query*, so the read above — issued under the current
+    // accessibility — cannot see an item an older build stored under the
+    // legacy one, and it wrongly looks like a first launch. Worse, a plain
+    // first-launch `write` below would then `SecItemAdd` a fresh identity
+    // that collides with the still-present legacy item on its primary key
+    // (account+service, which excludes accessibility), raising
+    // `errSecDuplicateItem` (-25299) — the "specified item already exists in
+    // the keychain" crash.
+    //
+    // So before treating this as a first launch, migrate any legacy item to
+    // the current options — preserving the existing identity (and therefore
+    // the deviceId, the mesh's trust anchor) instead of silently minting a
+    // new one. On Android (and on a clean iOS install) `iOptions` is
+    // irrelevant / no legacy item exists, so both probes below return null
+    // and control falls through to first launch (two extra reads on the
+    // once-per-install first-launch path — negligible, and simpler than
+    // platform-gating).
+    //
+    // Re-adding under the current accessibility is unavoidably a
+    // delete-then-add (a straight add collides with -25299; the plugin's
+    // `write` only updates the value, never the accessibility). That pair is
+    // NOT atomic, so — to keep the class's "an identity is never lost to a
+    // half-finished write" invariant — [_finalizeMigration] first stages the
+    // blob under [_migrationKey], so the identity is always durably present
+    // under some key. A crash mid-migration is resumed here, before the
+    // legacy probe, because the crash may already have removed the legacy
+    // item.
+    final staged = await _storage.read(key: _migrationKey);
+    if (staged != null) {
+      return _finalizeMigration(staged);
+    }
+
+    final legacyBlob = await _storage.read(
+      key: _identityKey,
+      iOptions: _legacyIOptions,
+    );
+    if (legacyBlob != null) {
+      // Validate before any destructive step: a corrupt legacy blob must
+      // surface as IdentityCorruptedException (never silently regenerated)
+      // and be left in place for recovery — so we neither stage nor delete
+      // it in that case.
+      await _decodeBlob(legacyBlob);
+      // Durable backup under a distinct key (a fresh add — no collision),
+      // written before the legacy item is touched.
+      await _storage.write(key: _migrationKey, value: legacyBlob);
+      return _finalizeMigration(legacyBlob);
+    }
+
     // Genuinely no blob key at all: first launch. Generate, persist as one
     // atomic write, and return.
     final displayName = defaultDisplayName();
@@ -94,6 +162,26 @@ class IdentityStore {
       key: _identityKey,
       value: await _encodeBlob(identity, displayName),
     );
+    return identity;
+  }
+
+  /// Completes an iOS-accessibility migration whose backup ([_migrationKey])
+  /// already holds [blob]: re-persists it under the current options and drops
+  /// the backup. Idempotent and crash-safe — if interrupted at any point,
+  /// [loadOrCreate]'s staged-resume branch re-enters here on the next launch,
+  /// because the backup survives until the primary item is durably rewritten.
+  Future<Identity> _finalizeMigration(String blob) async {
+    // Decode before the destructive delete so a corrupt backup surfaces as
+    // IdentityCorruptedException rather than being lost.
+    final identity = await _decodeBlob(blob);
+    // `delete` clears the accessibility constraint from its query, so this
+    // removes the legacy item whatever accessibility it was stored under. The
+    // subsequent add then succeeds with no colliding item present. The backup
+    // under [_migrationKey] covers the gap between these two calls.
+    await _storage.delete(key: _identityKey, iOptions: _legacyIOptions);
+    await _storage.write(key: _identityKey, value: blob);
+    // Primary item is now durable under the current options; drop the backup.
+    await _storage.delete(key: _migrationKey);
     return identity;
   }
 
@@ -201,6 +289,10 @@ class IdentityStore {
   /// unavoidable once a blob is truly unreadable.
   Future<void> reset() async {
     await _storage.delete(key: _identityKey);
+    // Also clear any migration backup: a leftover [_migrationKey] (from an
+    // interrupted migration) would otherwise let the next loadOrCreate resume
+    // it and resurrect the very identity this reset is meant to discard.
+    await _storage.delete(key: _migrationKey);
   }
 
   Future<String> _encodeBlob(Identity identity, String displayName) async {
