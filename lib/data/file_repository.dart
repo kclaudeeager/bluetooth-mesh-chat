@@ -49,6 +49,7 @@ class FileRepository {
             size: Value(p.totalBytes),
             sha256: Value(existing?.sha256 ?? ''),
             localPath: Value(existing?.localPath),
+            durationMs: Value(existing?.durationMs),
             direction: Value(p.direction.name),
             state: Value(p.state.name),
             bytesTransferred: Value(p.bytesTransferred),
@@ -97,6 +98,7 @@ class FileRepository {
     required String mime,
     required int size,
     required String localPath,
+    int? durationMs,
   }) {
     return _db.into(_db.files).insert(
           FilesCompanion.insert(
@@ -108,9 +110,16 @@ class FileRepository {
             localPath: Value(localPath),
             direction: 'outgoing',
             state: 'transferring',
+            durationMs: Value(durationMs),
           ),
           onConflict: DoUpdate(
-            (old) => FilesCompanion(localPath: Value(localPath)),
+            (old) => FilesCompanion(
+              localPath: Value(localPath),
+              // Only write durationMs when the caller actually has one, so
+              // a duration-less call can never wipe a previously-set value.
+              durationMs:
+                  durationMs == null ? const Value.absent() : Value(durationMs),
+            ),
             target: [_db.files.id],
           ),
         );
@@ -121,6 +130,14 @@ class FileRepository {
   Future<void> setLocalPath(String id, String localPath) {
     return (_db.update(_db.files)..where((t) => t.id.equals(id))).write(
       FilesCompanion(localPath: Value(localPath)),
+    );
+  }
+
+  /// Sets `durationMs` for [id] (e.g. once an audio file's duration has
+  /// been probed from its saved bytes). No-op if [id] has no row.
+  Future<void> setDurationMs(String id, int durationMs) {
+    return (_db.update(_db.files)..where((t) => t.id.equals(id))).write(
+      FilesCompanion(durationMs: Value(durationMs)),
     );
   }
 

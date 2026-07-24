@@ -225,4 +225,86 @@ void main() {
       expect(rows.length, 2);
     });
   });
+
+  group('durationMs', () {
+    test('setDurationMs writes the value; upsert preserves it', () async {
+      final db = AppDatabase(NativeDatabase.memory());
+      addTearDown(db.close);
+      final repo = FileRepository(db);
+
+      final fileId = Uint8List.fromList(List.filled(16, 7));
+      final id = FileRepository.hexOf(fileId);
+
+      // Seed a row via a progress snapshot (as the events listener does).
+      await repo.upsert(TransferProgress(
+        fileId: fileId,
+        name: 'voice-1.m4a',
+        mime: 'audio/mp4',
+        totalBytes: 100,
+        bytesTransferred: 100,
+        direction: TransferDirection.incoming,
+        state: TransferState.complete,
+      ));
+
+      await repo.setDurationMs(id, 7300);
+      expect((await repo.byId(id))!.durationMs, 7300);
+
+      // A late/duplicate progress event must NOT wipe durationMs (same
+      // carry-forward contract as localPath/sha256 — see the class doc).
+      await repo.upsert(TransferProgress(
+        fileId: fileId,
+        name: 'voice-1.m4a',
+        mime: 'audio/mp4',
+        totalBytes: 100,
+        bytesTransferred: 100,
+        direction: TransferDirection.incoming,
+        state: TransferState.complete,
+      ));
+      expect((await repo.byId(id))!.durationMs, 7300);
+    });
+
+    test('saveOutgoingCopy persists durationMs on insert AND on conflict',
+        () async {
+      final db = AppDatabase(NativeDatabase.memory());
+      addTearDown(db.close);
+      final repo = FileRepository(db);
+
+      // Insert branch: no row exists yet.
+      await repo.saveOutgoingCopy(
+        id: 'aa',
+        name: 'voice-2.m4a',
+        mime: 'audio/mp4',
+        size: 10,
+        localPath: '/tmp/aa.m4a',
+        durationMs: 5100,
+      );
+      expect((await repo.byId('aa'))!.durationMs, 5100);
+
+      // Conflict branch: events-listener upsert created the row first.
+      final fileId = Uint8List.fromList(List.filled(16, 9));
+      final id = FileRepository.hexOf(fileId);
+      await repo.upsert(TransferProgress(
+        fileId: fileId,
+        name: 'voice-3.m4a',
+        mime: 'audio/mp4',
+        totalBytes: 10,
+        bytesTransferred: 0,
+        direction: TransferDirection.outgoing,
+        state: TransferState.transferring,
+      ));
+      await repo.saveOutgoingCopy(
+        id: id,
+        name: 'voice-3.m4a',
+        mime: 'audio/mp4',
+        size: 10,
+        localPath: '/tmp/v3.m4a',
+        durationMs: 6200,
+      );
+      final row = (await repo.byId(id))!;
+      expect(row.durationMs, 6200);
+      expect(row.localPath, '/tmp/v3.m4a');
+      // The conflict branch must still leave transfer state alone.
+      expect(row.state, 'transferring');
+    });
+  });
 }
