@@ -50,6 +50,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     if (trimmed.isEmpty) return;
     final messenger = ScaffoldMessenger.of(context);
     await ref.read(identityStoreProvider).setDisplayName(trimmed);
+    if (!mounted) return;
     ref.invalidate(identityProvider);
     messenger.showSnackBar(const SnackBar(content: Text('Name updated')));
   }
