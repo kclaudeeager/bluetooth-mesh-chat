@@ -258,6 +258,7 @@ class FileTransferService {
     required String name,
     required String mime,
     required Uint8List bytes,
+    bool viewOnce = false,
   }) async {
     final selfId = await _self();
     final fileId = newFileId();
@@ -273,6 +274,7 @@ class FileTransferService {
         totalBytes: bytes.length,
         sha256: plainSha,
         chunks: const [],
+        viewOnce: viewOnce,
       )..state = TransferState.failed;
       _releaseOutgoing(transfer); // already terminal; keep the invariant
       _outgoing[_hex(fileId)] = transfer;
@@ -295,6 +297,7 @@ class FileTransferService {
       totalBytes: bytes.length,
       sha256: plainSha,
       chunks: chunks,
+      viewOnce: viewOnce,
     );
     _outgoing[_hex(fileId)] = transfer;
     _emit(transfer.progress());
@@ -456,6 +459,7 @@ class FileTransferService {
       totalBytes: offer.size,
       sha256: offer.sha256,
       totalChunks: totalChunks,
+      viewOnce: offer.viewOnce,
     );
     _incoming[key] = transfer;
     _emit(transfer.progress());
@@ -607,6 +611,13 @@ class FileTransferService {
   /// (see [_onOffer]'s `existing != null` branch), so calling this again
   /// mid-transfer is safe.
   Future<void> _sendOffer(_OutgoingTransfer transfer) async {
+    // View-once offers NEVER carry the plaintext sha256 on the wire: a
+    // flooded cleartext content hash is a durable fingerprint that would
+    // survive local "deletion" (anyone who saw the OFFER can still recognize
+    // the same bytes elsewhere), defeating the entire point of view-once.
+    // The receiver doesn't need it either — `CryptoBox`'s AEAD MAC already
+    // authenticates the decrypted plaintext (see `_finishIncoming`'s
+    // viewOnce skip below), so 32 zero bytes stand in for the real hash.
     await router.sendPacket(
       type: PacketType.fileOffer,
       recipient: transfer.to,
@@ -615,7 +626,8 @@ class FileTransferService {
         name: transfer.name,
         mime: transfer.mime,
         size: transfer.totalBytes,
-        sha256: transfer.sha256,
+        sha256: transfer.viewOnce ? Uint8List(32) : transfer.sha256,
+        viewOnce: transfer.viewOnce,
       )),
     );
   }
@@ -661,10 +673,17 @@ class FileTransferService {
       return;
     }
 
-    final actualSha = await sha256Of(plaintext);
-    if (!_bytesEqual(actualSha, transfer.sha256)) {
-      await _failIntegrity(transfer);
-      return;
+    // View-once offers carry a zeroed sha256 (see `_sendOffer`), not the
+    // real plaintext hash, so there is nothing meaningful to compare here —
+    // and nothing needed: `crypto.decrypt` above already authenticated
+    // `plaintext` via the AEAD MAC, which is a stronger, tamper-evident
+    // guarantee than a sha256 the sender could have gotten wrong anyway.
+    if (!transfer.viewOnce) {
+      final actualSha = await sha256Of(plaintext);
+      if (!_bytesEqual(actualSha, transfer.sha256)) {
+        await _failIntegrity(transfer);
+        return;
+      }
     }
 
     transfer.plaintext = plaintext;
@@ -677,6 +696,7 @@ class FileTransferService {
       name: transfer.name,
       mime: transfer.mime,
       bytes: plaintext,
+      viewOnce: transfer.viewOnce,
     ));
     // Bytes are surfaced (and, in production, persisted to disk + DB by the
     // composition root) via the callback above — release the in-memory
@@ -812,6 +832,7 @@ class TransferProgress {
   final String mime;
   final int totalBytes; // plaintext size
   final int bytesTransferred; // plaintext-equivalent bytes confirmed
+  final bool viewOnce;
 
   const TransferProgress({
     required this.fileId,
@@ -821,6 +842,7 @@ class TransferProgress {
     required this.mime,
     required this.totalBytes,
     required this.bytesTransferred,
+    this.viewOnce = false,
   });
 
   @override
@@ -836,6 +858,7 @@ class ReceivedFile {
   final String name;
   final String mime;
   final Uint8List bytes;
+  final bool viewOnce;
 
   const ReceivedFile({
     required this.fileId,
@@ -843,6 +866,7 @@ class ReceivedFile {
     required this.name,
     required this.mime,
     required this.bytes,
+    this.viewOnce = false,
   });
 }
 
@@ -870,6 +894,7 @@ class _OutgoingTransfer {
   final String mime;
   final int totalBytes;
   final Uint8List sha256;
+  final bool viewOnce;
   // Nulled once terminal (see `FileTransferService._releaseOutgoing`) —
   // non-null iff `state` is non-terminal.
   List<Uint8List>? chunks;
@@ -890,6 +915,7 @@ class _OutgoingTransfer {
     required this.totalBytes,
     required this.sha256,
     required this.chunks,
+    this.viewOnce = false,
   });
 
   TransferProgress progress() => TransferProgress(
@@ -900,6 +926,7 @@ class _OutgoingTransfer {
         mime: mime,
         totalBytes: totalBytes,
         bytesTransferred: bytesTransferred,
+        viewOnce: viewOnce,
       );
 }
 
@@ -911,6 +938,7 @@ class _IncomingTransfer {
   final int totalBytes;
   final Uint8List sha256;
   final int totalChunks;
+  final bool viewOnce;
 
   final Map<int, Uint8List> chunksBySeq = {};
   int chunksSinceAck = 0;
@@ -930,6 +958,7 @@ class _IncomingTransfer {
     required this.totalBytes,
     required this.sha256,
     required this.totalChunks,
+    this.viewOnce = false,
   });
 
   TransferProgress progress() => TransferProgress(
@@ -940,5 +969,6 @@ class _IncomingTransfer {
         mime: mime,
         totalBytes: totalBytes,
         bytesTransferred: bytesTransferred,
+        viewOnce: viewOnce,
       );
 }
