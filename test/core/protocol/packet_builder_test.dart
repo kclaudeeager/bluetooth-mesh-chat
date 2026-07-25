@@ -84,4 +84,42 @@ void main() {
         payload: Uint8List(0));
     expect(a.messageId, isNot(equals(b.messageId)));
   });
+
+  test('build honors an explicit ttl and rejects out-of-range', () async {
+    final peer = await mallory.deviceId;
+    final p = await builder.build(
+      type: PacketType.status,
+      recipient: peer,
+      payload: Uint8List.fromList([1]),
+      ttl: 1,
+    );
+    expect(p.ttl, 1);
+
+    final def = await builder.build(
+      type: PacketType.status,
+      recipient: peer,
+      payload: Uint8List.fromList([1]),
+    );
+    expect(def.ttl, builder.maxTtl);
+
+    expect(
+      () => builder.build(
+        type: PacketType.status,
+        recipient: peer,
+        payload: Uint8List.fromList([1]),
+        ttl: 0,
+      ),
+      throwsArgumentError,
+    );
+
+    expect(
+      () => builder.build(
+        type: PacketType.status,
+        recipient: peer,
+        payload: Uint8List.fromList([1]),
+        ttl: 256,
+      ),
+      throwsArgumentError,
+    );
+  });
 }

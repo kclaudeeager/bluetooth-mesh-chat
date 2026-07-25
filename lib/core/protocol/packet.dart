@@ -8,6 +8,13 @@ enum PacketType {
   message(0x02),
   broadcast(0x03),
   delivered(0x04),
+
+  /// Ephemeral typing/recording indicator (F4): 1-byte payload
+  /// (0 stopped, 1 typing, 2 recording), always ttl=1 + flags=0, sent only
+  /// on the recipient's own direct link (MeshRouter.sendDirectEphemeral) —
+  /// never relayed, never stored, never persisted. Old-version peers drop
+  /// unknown types at decode (PacketCodec), so mixed meshes are safe.
+  status(0x05),
   fileOffer(0x10),
   fileAccept(0x11),
   fileChunk(0x12),
