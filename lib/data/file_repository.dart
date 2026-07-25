@@ -39,6 +39,33 @@ class FileRepository {
   /// Inserts or updates a `files` row from a transfer's [TransferProgress]
   /// snapshot. See the class doc for why `localPath`/`sha256` are carried
   /// forward from any existing row rather than being reset.
+  ///
+  /// ## Why `viewedAt` is OMITTED from the companion entirely (attack fix)
+  ///
+  /// `viewOnce` IS written here (`Value(p.viewOnce)`) -- it self-refreshes
+  /// from every progress snapshot, same as `state`/`bytesTransferred`.
+  /// `viewedAt`, by contrast, never appears in this companion AT ALL, not
+  /// even as `Value(existing?.viewedAt)`. That is deliberate, not an
+  /// oversight: `insertOnConflictUpdate` only writes the columns actually
+  /// present in the `FilesCompanion` it's given (an omitted field is
+  /// `Value.absent()` and drift's generated `toColumns()` skips absent
+  /// fields entirely, so the `UPDATE ... SET` statement never mentions
+  /// `viewed_at` at all). If a late/duplicate progress event for an
+  /// already-viewed file raced `upsert` after `markViewed` had set
+  /// `viewedAt` -- e.g. a retransmitted final-chunk ack arriving after the
+  /// receiver already opened and burned the file -- carrying forward
+  /// `existing?.viewedAt` the same way `localPath`/`sha256`/`durationMs` are
+  /// carried forward would still WRITE that column back to its old value
+  /// via an ordinary `UPDATE`, which is safe only as long as nothing else
+  /// concurrently changed it. Omitting it entirely goes further: it makes
+  /// `viewedAt` structurally un-writable from this code path, so no future
+  /// change to this method's read-modify-write logic can accidentally null
+  /// (or otherwise touch) a `viewedAt` that [markViewed] already set. Once a
+  /// view-once file is burned, the ONLY way its `viewedAt` can ever change
+  /// again is a fresh transfer that reuses the same `files.id` primary key
+  /// (never happens in practice -- ids are transfer-scoped) inserting a
+  /// brand-new row. See the regression test in `file_repository_test.dart`
+  /// ("a late upsert after markViewed cannot erase a set viewedAt").
   Future<void> upsert(TransferProgress p) async {
     final id = hexOf(p.fileId);
     final existing = await byId(id);
@@ -54,6 +81,8 @@ class FileRepository {
             direction: Value(p.direction.name),
             state: Value(p.state.name),
             bytesTransferred: Value(p.bytesTransferred),
+            viewOnce: Value(p.viewOnce),
+            // viewedAt: deliberately absent -- see doc above.
           ),
         );
   }
@@ -168,5 +197,79 @@ class FileRepository {
     return _db.update(_db.files).write(
           const FilesCompanion(localPath: Value(null)),
         );
+  }
+
+  /// Sets `viewed_at` for [id] to [nowMs] -- but ONLY if it is not already
+  /// set (`UPDATE files SET viewed_at = ? WHERE id = ? AND viewed_at IS
+  /// NULL`). Returns whether THIS call was the one that set it: `true` if
+  /// exactly one row was updated, `false` if [id] doesn't exist or was
+  /// already viewed.
+  ///
+  /// This is the write-once "burn" gate for view-once files: `viewed_at IS
+  /// NULL` in the `WHERE` clause makes the whole check-and-set atomic at the
+  /// database level, so a double-tap on the bubble, or two concurrent
+  /// viewers (e.g. the UI racing a background sweep), can never both see
+  /// `true` -- only the first caller wins the race and is allowed to
+  /// display the file / trigger [ViewOnceJanitor] cleanup; every later
+  /// caller gets `false` and must no-op.
+  Future<bool> markViewed(String id, int nowMs) async {
+    final rowsAffected = await (_db.update(_db.files)
+          ..where((t) => t.id.equals(id) & t.viewedAt.isNull()))
+        .write(FilesCompanion(viewedAt: Value(nowMs)));
+    return rowsAffected == 1;
+  }
+
+  /// Nulls `localPath` for [id] (e.g. once [ViewOnceJanitor] has deleted a
+  /// view-once file's bytes off disk). No-op if [id] has no row.
+  ///
+  /// Unlike [setLocalPath] -- whose `String localPath` parameter can never
+  /// express "write null" -- this explicitly writes `Value(null)`, the same
+  /// pattern [clearLocalPaths] uses for every row.
+  Future<void> clearLocalPath(String id) {
+    return (_db.update(_db.files)..where((t) => t.id.equals(id))).write(
+      const FilesCompanion(localPath: Value(null)),
+    );
+  }
+
+  /// View-once rows that have been viewed (`viewedAt` set) but still have
+  /// bytes on disk (`localPath` still set) -- i.e. still need
+  /// [ViewOnceJanitor.consume] to delete the file and clear the path.
+  ///
+  /// In the steady state, the viewer UI calls `consume` itself right after
+  /// [markViewed] succeeds, so this list is normally empty; it exists for
+  /// [ViewOnceJanitor.sweep] to catch rows a crash left behind between "the
+  /// user viewed it" and "the bytes got deleted" (attack fix: a view-once
+  /// file must never survive a process restart merely because the app died
+  /// mid-cleanup).
+  Future<List<FileRow>> viewOnceNeedingCleanup() {
+    return (_db.select(_db.files)
+          ..where((t) =>
+              t.viewOnce.equals(true) &
+              t.viewedAt.isNotNull() &
+              t.localPath.isNotNull()))
+        .get();
+  }
+
+  /// View-once rows whose transfer finished (`state == 'complete'`) but
+  /// whose `localPath`/`viewedAt` were never recorded -- the crash window
+  /// between a received file's bytes landing on disk and
+  /// `providers.dart`'s `onFileReceived` callback ever calling
+  /// [setLocalPath] (or the file later being viewed).
+  ///
+  /// The bytes MAY already be sitting on disk, at the path
+  /// `FileStorage.pathFor(id: row.id, name: row.name)` would deterministically
+  /// reconstruct, with nothing in the database pointing at them. [attack
+  /// fix] An unrecorded view-once file must not be able to survive
+  /// indefinitely just because the app crashed at exactly the wrong moment
+  /// -- [ViewOnceJanitor.sweep] best-effort deletes whatever it finds at
+  /// that reconstructed path for every row this returns.
+  Future<List<FileRow>> viewOnceOrphanCandidates() {
+    return (_db.select(_db.files)
+          ..where((t) =>
+              t.viewOnce.equals(true) &
+              t.state.equals('complete') &
+              t.localPath.isNull() &
+              t.viewedAt.isNull()))
+        .get();
   }
 }

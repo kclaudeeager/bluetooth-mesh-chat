@@ -51,6 +51,7 @@ import '../data/drift_forward_queue.dart';
 import '../data/file_repository.dart';
 import '../data/file_storage.dart';
 import '../data/message_repository.dart';
+import '../data/view_once_janitor.dart';
 import '../services/chat_service.dart';
 import '../services/identity_store.dart';
 import '../services/media_saver.dart';
@@ -355,6 +356,7 @@ class ChatSystem {
   final MessageRepository messageRepository;
   final ChatService chatService;
   final FileRepository fileRepository;
+  final FileStorage fileStorage;
   final FileTransferService fileTransfer;
 
   /// Whether the underlying transport's `start()` actually came up (Phase
@@ -378,6 +380,7 @@ class ChatSystem {
     required this.messageRepository,
     required this.chatService,
     required this.fileRepository,
+    required this.fileStorage,
     required this.fileTransfer,
     required this.transportAvailable,
   });
@@ -563,6 +566,14 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
   final fileRepository = FileRepository(db);
   final fileStorageDir = await ref.watch(fileStorageDirectoryProvider.future);
   final fileStorage = FileStorage(fileStorageDir);
+
+  // F5-T4: crash-recovery sweep for view-once files -- catches any cleanup
+  // a previous run's crash interrupted (a viewed-but-not-yet-deleted file,
+  // or a completed transfer whose localPath/viewedAt were never recorded).
+  // Fire-and-forget: must not delay the rest of composition on disk I/O,
+  // and a clean system does no work anyway. See ViewOnceJanitor's doc.
+  unawaited(ViewOnceJanitor(fileRepository, fileStorage).sweep());
+
   final fileTransfer = FileTransferService(
     identity: identity,
     router: router,
@@ -650,6 +661,7 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
     messageRepository: messageRepository,
     chatService: chatService,
     fileRepository: fileRepository,
+    fileStorage: fileStorage,
     fileTransfer: fileTransfer,
     transportAvailable: transport.isAvailable,
   );
@@ -725,6 +737,22 @@ final fileTransferServiceProvider = FutureProvider<FileTransferService>(
 /// needs the file repository.
 final fileRepositoryProvider = FutureProvider<FileRepository>(
   (ref) async => (await ref.watch(chatSystemProvider.future)).fileRepository,
+  retry: _noRetry,
+);
+
+/// A [ViewOnceJanitor] built from the same [FileRepository]/[FileStorage]
+/// instances [chatSystemProvider] wires up (mirrors [fileRepositoryProvider]
+/// -- a thin projection, not a second composition). The composition root
+/// itself already runs [ViewOnceJanitor.sweep] once at startup (see
+/// [chatSystemProvider]); this provider exists so the view-once viewer UI
+/// (Task 6) can call [ViewOnceJanitor.consume] after a file is burned and
+/// viewed, without reconstructing the janitor or reaching into
+/// [ChatSystem]'s fields itself.
+final viewOnceJanitorProvider = FutureProvider<ViewOnceJanitor>(
+  (ref) async {
+    final system = await ref.watch(chatSystemProvider.future);
+    return ViewOnceJanitor(system.fileRepository, system.fileStorage);
+  },
   retry: _noRetry,
 );
 

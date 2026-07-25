@@ -54,12 +54,24 @@ class FileStorage {
     final receivedDir = Directory(_receivedDirPath);
     await receivedDir.create(recursive: true);
 
-    final safeName = _sanitize(name);
-    final out = File(
-      '${receivedDir.path}${Platform.pathSeparator}${id}_$safeName',
-    );
+    final out = File(pathFor(id: id, name: name));
     await out.writeAsBytes(bytes, flush: true);
     return out.path;
+  }
+
+  /// The deterministic path a file with [id]/[name] is (or would be)
+  /// written to by [saveBytes] -- `<baseDir>/received/<id>_sanitized-name`
+  /// -- WITHOUT touching disk (no directory creation, no write). Extracted
+  /// out of [saveBytes] as the single source of truth so
+  /// `ViewOnceJanitor.sweep`'s crash-window orphan cleanup (see
+  /// `FileRepository.viewOnceOrphanCandidates`) can reconstruct the exact
+  /// same path a completed-but-unrecorded transfer's bytes would have
+  /// landed at, purely from the `files` row's `id`/`name`, and best-effort
+  /// delete it -- without this ever drifting out of sync with what
+  /// [saveBytes] actually writes.
+  String pathFor({required String id, required String name}) {
+    final safeName = _sanitize(name);
+    return '$_receivedDirPath${Platform.pathSeparator}${id}_$safeName';
   }
 
   /// The single source of truth for the `received/` directory's path --

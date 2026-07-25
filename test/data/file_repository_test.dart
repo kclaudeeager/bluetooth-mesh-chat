@@ -28,6 +28,7 @@ void main() {
     String mime = 'image/jpeg',
     int totalBytes = 1000,
     int bytesTransferred = 400,
+    bool viewOnce = false,
   }) {
     return TransferProgress(
       fileId: id,
@@ -37,6 +38,7 @@ void main() {
       mime: mime,
       totalBytes: totalBytes,
       bytesTransferred: bytesTransferred,
+      viewOnce: viewOnce,
     );
   }
 
@@ -319,6 +321,172 @@ void main() {
       expect(row.localPath, '/tmp/v3.m4a');
       // The conflict branch must still leave transfer state alone.
       expect(row.state, 'transferring');
+    });
+  });
+
+  group('markViewed', () {
+    test('sets viewedAt and returns true the first time; returns false and '
+        'leaves it unchanged on a second call (double-tap-safe gate)',
+        () async {
+      final repo = FileRepository(db);
+      final id = fileId(20);
+      final hex = FileRepository.hexOf(id);
+      await repo.upsert(progressOf(
+        id: id,
+        state: TransferState.complete,
+        viewOnce: true,
+      ));
+
+      final first = await repo.markViewed(hex, 1000);
+      expect(first, isTrue);
+      expect((await repo.byId(hex))!.viewedAt, 1000);
+
+      final second = await repo.markViewed(hex, 2000);
+      expect(second, isFalse);
+      expect((await repo.byId(hex))!.viewedAt, 1000); // unchanged
+    });
+
+    test('returns false for a nonexistent id', () async {
+      final repo = FileRepository(db);
+      expect(await repo.markViewed('nope', 1000), isFalse);
+    });
+  });
+
+  group('upsert omits viewedAt (attack-fix regression)', () {
+    test('a late upsert after markViewed cannot erase a set viewedAt',
+        () async {
+      final repo = FileRepository(db);
+      final id = fileId(21);
+      final hex = FileRepository.hexOf(id);
+      await repo.upsert(progressOf(
+        id: id,
+        state: TransferState.complete,
+        viewOnce: true,
+      ));
+      final burned = await repo.markViewed(hex, 5000);
+      expect(burned, isTrue);
+
+      // A late/duplicate progress event arrives for the same transfer AFTER
+      // the file has already been viewed -- e.g. a retransmitted final
+      // chunk ack. If upsert's companion carried `viewedAt: Value(null)`,
+      // drift's insertOnConflictUpdate would write it and un-burn the file.
+      await repo.upsert(progressOf(
+        id: id,
+        state: TransferState.complete,
+        viewOnce: true,
+        bytesTransferred: 1000,
+      ));
+
+      final row = await repo.byId(hex);
+      expect(row!.viewedAt, 5000, reason: 'late upsert must not null viewedAt');
+      expect(row.state, 'complete');
+    });
+
+    test('upsert persists viewOnce from the progress snapshot', () async {
+      final repo = FileRepository(db);
+      final id = fileId(22);
+      final hex = FileRepository.hexOf(id);
+      await repo.upsert(progressOf(id: id, viewOnce: true));
+      expect((await repo.byId(hex))!.viewOnce, isTrue);
+    });
+  });
+
+  group('clearLocalPath', () {
+    test('nulls localPath for the given id, keeping the row', () async {
+      final repo = FileRepository(db);
+      final id = fileId(23);
+      final hex = FileRepository.hexOf(id);
+      await repo.upsert(progressOf(id: id));
+      await repo.setLocalPath(hex, '/tmp/received/foo.jpg');
+
+      await repo.clearLocalPath(hex);
+
+      final row = await repo.byId(hex);
+      expect(row, isNotNull);
+      expect(row!.localPath, isNull);
+    });
+  });
+
+  group('viewOnceNeedingCleanup', () {
+    test('finds only viewOnce rows with viewedAt set and localPath still '
+        'present', () async {
+      final repo = FileRepository(db);
+
+      // Matches: viewOnce, viewed, localPath present.
+      final match = fileId(30);
+      final matchHex = FileRepository.hexOf(match);
+      await repo.upsert(progressOf(
+          id: match, state: TransferState.complete, viewOnce: true));
+      await repo.setLocalPath(matchHex, '/tmp/match.jpg');
+      await repo.markViewed(matchHex, 1000);
+
+      // Not view-once at all.
+      final notViewOnce = fileId(31);
+      final notViewOnceHex = FileRepository.hexOf(notViewOnce);
+      await repo.upsert(progressOf(
+          id: notViewOnce, state: TransferState.complete, viewOnce: false));
+      await repo.setLocalPath(notViewOnceHex, '/tmp/other.jpg');
+      await repo.markViewed(notViewOnceHex, 1000);
+
+      // View-once but not yet viewed.
+      final unviewed = fileId(32);
+      final unviewedHex = FileRepository.hexOf(unviewed);
+      await repo.upsert(progressOf(
+          id: unviewed, state: TransferState.complete, viewOnce: true));
+      await repo.setLocalPath(unviewedHex, '/tmp/unviewed.jpg');
+
+      // View-once, viewed, but already cleaned up (no localPath).
+      final cleaned = fileId(33);
+      final cleanedHex = FileRepository.hexOf(cleaned);
+      await repo.upsert(progressOf(
+          id: cleaned, state: TransferState.complete, viewOnce: true));
+      await repo.markViewed(cleanedHex, 1000);
+
+      final rows = await repo.viewOnceNeedingCleanup();
+      expect(rows.map((r) => r.id), [matchHex]);
+    });
+  });
+
+  group('viewOnceOrphanCandidates', () {
+    test('finds complete viewOnce rows with no localPath and no viewedAt',
+        () async {
+      final repo = FileRepository(db);
+
+      // Matches: viewOnce, complete, no localPath, never viewed --
+      // crash-window row.
+      final orphan = fileId(40);
+      final orphanHex = FileRepository.hexOf(orphan);
+      await repo.upsert(progressOf(
+          id: orphan, state: TransferState.complete, viewOnce: true));
+
+      // Not complete yet.
+      final inProgress = fileId(41);
+      await repo.upsert(progressOf(
+          id: inProgress,
+          state: TransferState.transferring,
+          viewOnce: true));
+
+      // Not view-once.
+      final notViewOnce = fileId(42);
+      await repo.upsert(progressOf(
+          id: notViewOnce, state: TransferState.complete, viewOnce: false));
+
+      // Complete + viewOnce but already has a localPath.
+      final hasPath = fileId(43);
+      final hasPathHex = FileRepository.hexOf(hasPath);
+      await repo.upsert(progressOf(
+          id: hasPath, state: TransferState.complete, viewOnce: true));
+      await repo.setLocalPath(hasPathHex, '/tmp/has-path.jpg');
+
+      // Complete + viewOnce, no localPath, but already viewed.
+      final alreadyViewed = fileId(44);
+      final alreadyViewedHex = FileRepository.hexOf(alreadyViewed);
+      await repo.upsert(progressOf(
+          id: alreadyViewed, state: TransferState.complete, viewOnce: true));
+      await repo.markViewed(alreadyViewedHex, 1000);
+
+      final rows = await repo.viewOnceOrphanCandidates();
+      expect(rows.map((r) => r.id), [orphanHex]);
     });
   });
 }
