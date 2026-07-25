@@ -1162,6 +1162,49 @@ void main() {
         await settleDriftWatchTeardown(tester);
       });
 
+      testWidgets(
+        'a recording keeps re-sending recording on each tick, so the '
+        'receiver indicator does not expire mid-recording',
+        (tester) async {
+          final calls = <(DeviceId, PeerActivity)>[];
+          final fakeRecorder = FakeVoiceRecorder();
+          await pumpChat(
+            tester,
+            extraOverrides: [
+              sendTypingSignalProvider.overrideWithValue((to, activity) async {
+                calls.add((to, activity));
+              }),
+              voiceRecorderProvider.overrideWithValue(fakeRecorder),
+            ],
+          );
+          await tester.pumpAndSettle();
+
+          await tester.tap(find.byKey(const Key('chat-mic-button')));
+          await tester.pump(); // start -> initial recording signal
+          // Advance three one-second ticks of the periodic recorder timer.
+          await tester.pump(const Duration(seconds: 1));
+          await tester.pump(const Duration(seconds: 1));
+          await tester.pump(const Duration(seconds: 1));
+
+          // Start + 3 ticks: recording is re-sent, not sent once. All signals
+          // so far are `recording` (no stopped until the user stops).
+          final recordingCount =
+              calls.where((c) => c.$2 == PeerActivity.recording).length;
+          expect(recordingCount, greaterThanOrEqualTo(4));
+          expect(
+            calls.every((c) => c.$2 == PeerActivity.recording),
+            isTrue,
+          );
+
+          await tester.tap(
+            find.byKey(const Key('chat-recording-cancel-button')),
+          );
+          await tester.pump();
+          await tester.pump();
+          await settleDriftWatchTeardown(tester);
+        },
+      );
+
       testWidgets('stopping to preview sends stopped', (tester) async {
         final calls = <(DeviceId, PeerActivity)>[];
         final fakeRecorder = FakeVoiceRecorder();

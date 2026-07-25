@@ -496,6 +496,15 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       setState(() => _elapsed += const Duration(seconds: 1));
+      // Refresh the peer's "recording voice…" indicator. Unlike the composer
+      // (whose keystrokes re-send `typing` and keep refreshing the receiver's
+      // expiry), the recorder has no other refresh driver, so a voice note
+      // longer than peerActivityProvider's expiry window would otherwise make
+      // the indicator wink out mid-recording. The service-side debounce
+      // rate-limits this tick to ~one packet per window.
+      unawaited(
+        ref.read(sendTypingSignalProvider)(peerId, PeerActivity.recording),
+      );
     });
   }
 

@@ -1009,7 +1009,17 @@ final peerActivityProvider = StreamProvider.family<PeerActivity, String>((
 final sendTypingSignalProvider =
     Provider<Future<void> Function(DeviceId, PeerActivity)>((ref) {
       return (to, activity) async {
-        final chatService = await ref.read(chatServiceProvider.future);
-        await chatService.sendActivityStatus(to, activity);
+        // Fire-and-forget, ephemeral: callers use `unawaited(...)`, so guard
+        // the whole body — if chatServiceProvider is transiently in an error
+        // state, an unguarded rejection would surface as an unhandled zone
+        // error. Silently dropping a typing/recording signal is the correct,
+        // best-effort behavior (matches ChatService.sendActivityStatus and
+        // MeshRouter.sendDirectEphemeral, which already swallow send errors).
+        try {
+          final chatService = await ref.read(chatServiceProvider.future);
+          await chatService.sendActivityStatus(to, activity);
+        } catch (_) {
+          // Ephemeral indicator — drop on any failure.
+        }
       };
     });
