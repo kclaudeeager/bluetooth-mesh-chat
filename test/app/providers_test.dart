@@ -3,16 +3,20 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:bluetooth_chat/app/null_transport.dart';
+import 'package:bluetooth_chat/app/preferences.dart'
+    show sharedPreferencesProvider;
 import 'package:bluetooth_chat/app/providers.dart';
 import 'package:bluetooth_chat/data/app_database.dart';
 import 'package:bluetooth_chat/data/file_repository.dart';
 import 'package:bluetooth_chat/data/message_repository.dart';
+import 'package:bluetooth_chat/services/chat_service.dart' show PeerActivity;
 import 'package:bluetooth_chat/services/identity_store.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../support/fake_secure_storage.dart';
 import '../support/in_memory_network.dart';
@@ -38,7 +42,9 @@ class _FailingStartTransport implements Transport {
 
   @override
   Future<void> send(PeerId peer, Uint8List frame) async {
-    throw StateError('_FailingStartTransport has no peers; cannot send to $peer');
+    throw StateError(
+      '_FailingStartTransport has no peers; cannot send to $peer',
+    );
   }
 
   @override
@@ -80,7 +86,9 @@ class _HangingStartTransport implements Transport {
 
   @override
   Future<void> send(PeerId peer, Uint8List frame) async {
-    throw StateError('_HangingStartTransport has no peers; cannot send to $peer');
+    throw StateError(
+      '_HangingStartTransport has no peers; cannot send to $peer',
+    );
   }
 
   @override
@@ -111,9 +119,32 @@ const _identityKey = 'identity.v1';
 /// [startTimeout], when given, overrides `startTimeoutProvider` — used by
 /// the hanging-start test below to shrink the 8s production timeout down
 /// to milliseconds so the test doesn't actually have to wait.
-ProviderContainer _buildContainer(Transport transport, {Duration? startTimeout}) {
+///
+/// [activityExpiry], when given, overrides `peerActivityExpiryProvider` —
+/// used by `peerActivityProvider`'s auto-expiry test to shrink the 6s
+/// production default down to milliseconds, same rationale as
+/// [startTimeout].
+///
+/// Also overrides [sharedPreferencesProvider] with a fresh mock-backed
+/// [SharedPreferences] instance (`SharedPreferences.setMockInitialValues`),
+/// same as `test/ui/test_harness.dart`'s `testOverrides()` -- `ChatService`
+/// (via `chatSystemProvider`'s `shareActivity` wiring, F4 Task 4) now reads
+/// [typingIndicatorsEnabledProvider], which reads [sharedPreferencesProvider],
+/// the first time `sendActivityStatus` is actually called. Without this,
+/// every test that calls `sendActivityStatus`/`sendTypingSignalProvider`
+/// would hit `sharedPreferencesProvider`'s throw-by-default. This is the one
+/// piece requiring an actual async instance rather than a plain value, so
+/// `_buildContainer` itself is `Future`-returning; callers `await` it.
+Future<ProviderContainer> _buildContainer(
+  Transport transport, {
+  Duration? startTimeout,
+  Duration? activityExpiry,
+}) async {
+  SharedPreferences.setMockInitialValues({});
+  final prefs = await SharedPreferences.getInstance();
   final container = ProviderContainer(
     overrides: [
+      sharedPreferencesProvider.overrideWithValue(prefs),
       appDatabaseProvider.overrideWith((ref) {
         final db = AppDatabase(NativeDatabase.memory());
         ref.onDispose(db.close);
@@ -130,6 +161,8 @@ ProviderContainer _buildContainer(Transport transport, {Duration? startTimeout})
       }),
       if (startTimeout != null)
         startTimeoutProvider.overrideWithValue(startTimeout),
+      if (activityExpiry != null)
+        peerActivityExpiryProvider.overrideWithValue(activityExpiry),
     ],
   );
   addTearDown(container.dispose);
@@ -157,6 +190,28 @@ Future<T> _readStream<T>(
   return container.read(provider.future);
 }
 
+/// Polls [condition] (with a short real-time sleep between checks) until it
+/// returns `true` or [timeout] elapses, in which case the test fails.
+///
+/// Used instead of a single fixed `Future.delayed` for asserting on
+/// [peerActivityExpiryProvider]'s real `Timer`-driven auto-expiry: waiting a
+/// hard-coded multiple of the configured expiry duration is inherently
+/// racy against system/CI scheduling jitter (too short: flaky failure; too
+/// long: a slow, wasteful test) -- polling converges as soon as the
+/// condition is actually true, and only fails for a genuine regression.
+Future<void> _waitUntil(
+  bool Function() condition, {
+  Duration timeout = const Duration(seconds: 5),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (!condition()) {
+    if (DateTime.now().isAfter(deadline)) {
+      fail('condition not met within $timeout');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+}
+
 void main() {
   setUpAll(() {
     // Every test in this file opens several independent in-memory
@@ -168,14 +223,13 @@ void main() {
 
   group('two-container integration: the provider graph yields a working '
       'two-node system', () {
-    test(
-        'A and B, each composed from its own ProviderContainer sharing an '
+    test('A and B, each composed from its own ProviderContainer sharing an '
         'InMemoryNetwork, exchange ANNOUNCE then an encrypted DM end-to-end '
         'through the graph — B receives+persists it via its '
         'messageRepository, and A sees delivered', () async {
       final net = InMemoryNetwork();
-      final containerA = _buildContainer(net.node('A'));
-      final containerB = _buildContainer(net.node('B'));
+      final containerA = await _buildContainer(net.node('A'));
+      final containerB = await _buildContainer(net.node('B'));
 
       // Resolving chatSystemProvider drives the whole composition root:
       // identity load-or-create, drift-store hydration, MeshRouter.start,
@@ -201,7 +255,9 @@ void main() {
       // B decrypted and durably persisted the DM, reachable through the
       // exact MessageRepository the provider graph constructed for B.
       final bConvo = await systemB.messageRepository.ensureDm(aId);
-      final bRows = await systemB.messageRepository.watchConversation(bConvo.id).first;
+      final bRows = await systemB.messageRepository
+          .watchConversation(bConvo.id)
+          .first;
       expect(bRows, hasLength(1));
       expect(bRows.single.body, 'hi from A');
       expect(bRows.single.status, 'received');
@@ -209,13 +265,18 @@ void main() {
       // A's outgoing copy reached 'delivered': the DELIVERED receipt
       // round-tripped back through both containers' MeshRouters/ChatServices.
       final aConvo = await systemA.messageRepository.ensureDm(bId);
-      final aRows = await systemA.messageRepository.watchConversation(aConvo.id).first;
+      final aRows = await systemA.messageRepository
+          .watchConversation(aConvo.id)
+          .first;
       expect(aRows.single.status, 'delivered');
       expect(aRows.single.id, bRows.single.id);
 
       // The reactive UI providers reflect the same state, resolved through
       // each container independently.
-      final bConversations = await _readStream(containerB, conversationsProvider);
+      final bConversations = await _readStream(
+        containerB,
+        conversationsProvider,
+      );
       expect(bConversations.map((c) => c.id), contains(bConvo.id));
 
       final bConvoMessages = await _readStream(
@@ -227,11 +288,10 @@ void main() {
   });
 
   group('single-container: the bootstrap holder + reactive providers', () {
-    test(
-        'identity loads, chatService/messageRepository are wired end-to-end, '
+    test('identity loads, chatService/messageRepository are wired end-to-end, '
         'sendNearby persists locally, and conversationsProvider/'
         'conversationMessagesProvider reflect it', () async {
-      final container = _buildContainer(NullTransport());
+      final container = await _buildContainer(NullTransport());
 
       final system = await container.read(chatSystemProvider.future);
 
@@ -243,8 +303,9 @@ void main() {
       // chatSystemProvider constructed — proving they're projections, not
       // separate constructions.
       final chatService = await container.read(chatServiceProvider.future);
-      final messageRepository =
-          await container.read(messageRepositoryProvider.future);
+      final messageRepository = await container.read(
+        messageRepositoryProvider.future,
+      );
       expect(identical(chatService, system.chatService), isTrue);
       expect(identical(messageRepository, system.messageRepository), isTrue);
 
@@ -275,61 +336,63 @@ void main() {
 
   group('file transfer providers', () {
     test(
-        'fileTransferServiceProvider/fileRepositoryProvider project the same '
-        'instances chatSystemProvider constructed, and '
-        'fileTransferProgressProvider reflects a completed receive end-to-end',
-        () async {
-      final net = InMemoryNetwork();
-      final containerA = _buildContainer(net.node('A'));
-      final containerB = _buildContainer(net.node('B'));
+      'fileTransferServiceProvider/fileRepositoryProvider project the same '
+      'instances chatSystemProvider constructed, and '
+      'fileTransferProgressProvider reflects a completed receive end-to-end',
+      () async {
+        final net = InMemoryNetwork();
+        final containerA = await _buildContainer(net.node('A'));
+        final containerB = await _buildContainer(net.node('B'));
 
-      final systemA = await containerA.read(chatSystemProvider.future);
-      final systemB = await containerB.read(chatSystemProvider.future);
+        final systemA = await containerA.read(chatSystemProvider.future);
+        final systemB = await containerB.read(chatSystemProvider.future);
 
-      final fileTransferB =
-          await containerB.read(fileTransferServiceProvider.future);
-      final fileRepositoryB =
-          await containerB.read(fileRepositoryProvider.future);
-      expect(identical(fileTransferB, systemB.fileTransfer), isTrue);
-      expect(identical(fileRepositoryB, systemB.fileRepository), isTrue);
+        final fileTransferB = await containerB.read(
+          fileTransferServiceProvider.future,
+        );
+        final fileRepositoryB = await containerB.read(
+          fileRepositoryProvider.future,
+        );
+        expect(identical(fileTransferB, systemB.fileTransfer), isTrue);
+        expect(identical(fileRepositoryB, systemB.fileRepository), isTrue);
 
-      final aId = await systemA.identity.deviceId;
-      final bId = await systemB.identity.deviceId;
-      net.link('A', 'B');
-      await settle();
+        final aId = await systemA.identity.deviceId;
+        final bId = await systemB.identity.deviceId;
+        net.link('A', 'B');
+        await settle();
 
-      final bytes = Uint8List.fromList(List.generate(50, (i) => i));
-      final handle = await systemA.fileTransfer.sendFile(
-        to: bId,
-        name: 'note.txt',
-        mime: 'text/plain',
-        bytes: bytes,
-      );
-      await settle(30);
+        final bytes = Uint8List.fromList(List.generate(50, (i) => i));
+        final handle = await systemA.fileTransfer.sendFile(
+          to: bId,
+          name: 'note.txt',
+          mime: 'text/plain',
+          bytes: bytes,
+        );
+        await settle(30);
 
-      final hexId = FileRepository.hexOf(handle.fileId);
-      final progress = await _readStream(
-        containerB,
-        fileTransferProgressProvider(hexId),
-      );
-      expect(progress, isNotNull);
-      expect(progress!.state, 'complete');
-      expect(progress.localPath, isNotNull);
-      expect(progress.direction, 'incoming');
+        final hexId = FileRepository.hexOf(handle.fileId);
+        final progress = await _readStream(
+          containerB,
+          fileTransferProgressProvider(hexId),
+        );
+        expect(progress, isNotNull);
+        expect(progress!.state, 'complete');
+        expect(progress.localPath, isNotNull);
+        expect(progress.direction, 'incoming');
 
-      // A's own persisted row also reached complete.
-      final aRow = await systemA.fileRepository.byId(hexId);
-      expect(aRow, isNotNull);
-      expect(aRow!.state, 'complete');
-      // aId is unused otherwise; keep the sanity check that identities
-      // differ (mirrors the DM test above).
-      expect(aId, isNot(bId));
-    });
+        // A's own persisted row also reached complete.
+        final aRow = await systemA.fileRepository.byId(hexId);
+        expect(aRow, isNotNull);
+        expect(aRow!.state, 'complete');
+        // aId is unused otherwise; keep the sanity check that identities
+        // differ (mirrors the DM test above).
+        expect(aId, isNot(bId));
+      },
+    );
   });
 
   group('identityProvider error surface', () {
-    test(
-        'a corrupted persisted identity blob surfaces as an AsyncError on '
+    test('a corrupted persisted identity blob surfaces as an AsyncError on '
         'identityProvider, not a silently-regenerated identity', () async {
       final storage = FakeSecureStorage();
       await storage.write(key: _identityKey, value: 'not valid json at all');
@@ -351,11 +414,10 @@ void main() {
   });
 
   group('transport start() failure tolerance (Phase 2b Task 6)', () {
-    test(
-        'chatSystemProvider still resolves — and transportAvailable/'
+    test('chatSystemProvider still resolves — and transportAvailable/'
         'bluetoothAvailableProvider reflect false — when the transport\'s '
         'start() throws (e.g. Bluetooth off / permission denied)', () async {
-      final container = _buildContainer(_FailingStartTransport());
+      final container = await _buildContainer(_FailingStartTransport());
 
       // Composition root itself must not surface an AsyncError.
       final system = await container.read(chatSystemProvider.future);
@@ -369,29 +431,25 @@ void main() {
           .first;
       expect(nearbyRows, hasLength(1));
 
-      final available =
-          await container.read(bluetoothAvailableProvider.future);
+      final available = await container.read(bluetoothAvailableProvider.future);
       expect(available, isFalse);
     });
 
-    test(
-        'bluetoothAvailableProvider reflects true when the transport starts '
+    test('bluetoothAvailableProvider reflects true when the transport starts '
         'successfully', () async {
-      final container = _buildContainer(NullTransport());
+      final container = await _buildContainer(NullTransport());
 
-      final available =
-          await container.read(bluetoothAvailableProvider.future);
+      final available = await container.read(bluetoothAvailableProvider.future);
       expect(available, isTrue);
     });
 
-    test(
-        'chatSystemProvider still resolves — and transportAvailable/'
+    test('chatSystemProvider still resolves — and transportAvailable/'
         'bluetoothAvailableProvider reflect false — when the transport\'s '
         'start() HANGS forever instead of throwing (the real iOS failure '
         'mode: a CoreBluetooth delegate callback that never fires because '
         'Bluetooth is off / permission denied), thanks to '
         '_ResilientTransport\'s start timeout', () async {
-      final container = _buildContainer(
+      final container = await _buildContainer(
         _HangingStartTransport(),
         // Shrinks the 8s production default down to 100ms so this test
         // doesn't actually wait — proves the timeout duration is
@@ -405,15 +463,13 @@ void main() {
       final system = await container.read(chatSystemProvider.future);
       expect(system.transportAvailable, isFalse);
 
-      final available =
-          await container.read(bluetoothAvailableProvider.future);
+      final available = await container.read(bluetoothAvailableProvider.future);
       expect(available, isFalse);
     });
   });
 
   group('secureStorageProvider hardening (P6 Task 2)', () {
-    test(
-        'the REAL (non-overridden) secureStorageProvider constructs '
+    test('the REAL (non-overridden) secureStorageProvider constructs '
         'FlutterSecureStorage with the hardened iOS keychain accessibility '
         '— first_unlock_this_device: available after first unlock, never '
         'synced to iCloud, never restorable to another device', () {
@@ -430,6 +486,165 @@ void main() {
         KeychainAccessibility.first_unlock_this_device,
       );
       expect(storage.iOptions.synchronizable, isFalse);
+    });
+  });
+
+  group('onlineContactsProvider (F4 Task 4)', () {
+    test('seeds empty before any peer is linked, then reflects the hex '
+        'DeviceId of a peer once router.directPeers actually binds it '
+        '(re-emitting on transport.peerEvents/router.peerConnected) — and '
+        'drops it again once the link is severed', () async {
+      final net = InMemoryNetwork();
+      final containerA = await _buildContainer(net.node('A'));
+      final containerB = await _buildContainer(net.node('B'));
+
+      final systemB = await containerB.read(chatSystemProvider.future);
+      final bId = await systemB.identity.deviceId;
+
+      // Keeps a listener alive for the container's lifetime (same
+      // rationale as `_readStream`'s doc) so onlineContactsProvider's
+      // subscription survives across the whole test, picking up every
+      // re-emission below rather than only its first value.
+      final initial = await _readStream(containerA, onlineContactsProvider);
+      expect(initial, isEmpty);
+
+      // Links the two simulated transports, letting MeshRouter's ANNOUNCE
+      // round-trip actually bind B's PeerId to its DeviceId in A's
+      // directPeers (mirrors the two-container DM test above).
+      net.link('A', 'B');
+      await settle();
+
+      final afterLink = containerA.read(onlineContactsProvider).value;
+      expect(afterLink, contains(bId.hex));
+
+      // Severing the link fires transport.peerEvents(connected: false),
+      // which MeshRouter's own peerEvents listener uses to remove the
+      // binding from directPeers — proving onlineContactsProvider's
+      // transport.peerEvents subscription (not just peerConnected) is
+      // load-bearing for catching a disconnect.
+      net.unlink('A', 'B');
+      await settle();
+
+      final afterUnlink = containerA.read(onlineContactsProvider).value;
+      expect(afterUnlink, isNot(contains(bId.hex)));
+    });
+  });
+
+  group('peerActivityProvider (F4 Task 4)', () {
+    test(
+      'emits a peer\'s activity from chatService.peerActivity filtered to '
+      'that peer\'s hex DeviceId, and auto-expires a non-stopped activity '
+      'to PeerActivity.stopped after the configured silence window',
+      () async {
+        final net = InMemoryNetwork();
+        // Generous relative to settle()'s own real-time overhead (a handful
+        // of pumpEventQueue rounds) so the pre-expiry assertion below isn't
+        // racy -- the actual wait for expiry uses _waitUntil's polling, not
+        // a fixed multiple of this, so this value need only be "comfortably
+        // longer than setup work", not tightly tuned.
+        final activityExpiry = const Duration(milliseconds: 500);
+        final containerA = await _buildContainer(
+          net.node('A'),
+          activityExpiry: activityExpiry,
+        );
+        final containerB = await _buildContainer(
+          net.node('B'),
+          activityExpiry: activityExpiry,
+        );
+
+        final systemA = await containerA.read(chatSystemProvider.future);
+        final systemB = await containerB.read(chatSystemProvider.future);
+        final aId = await systemA.identity.deviceId;
+        final bId = await systemB.identity.deviceId;
+
+        net.link('A', 'B');
+        await settle();
+
+        final events = <PeerActivity>[];
+        containerB.listen(
+          peerActivityProvider(aId.hex),
+          (_, next) => next.whenData(events.add),
+        );
+        await settle();
+        // The provider's initial value -- no activity known yet.
+        expect(events, [PeerActivity.stopped]);
+
+        await systemA.chatService.sendActivityStatus(bId, PeerActivity.typing);
+        await settle();
+
+        expect(events, [PeerActivity.stopped, PeerActivity.typing]);
+
+        // No further activity arrives from A -- the armed expiry Timer
+        // should synthesize `stopped` locally, without any further packet
+        // from the peer. Polls rather than a fixed delay so the test is
+        // neither flaky nor slower than it needs to be.
+        await _waitUntil(() => events.length > 2);
+
+        expect(events.last, PeerActivity.stopped);
+        expect(events, [
+          PeerActivity.stopped,
+          PeerActivity.typing,
+          PeerActivity.stopped,
+        ]);
+      },
+    );
+
+    test('a fresh non-stopped event from the SAME peer resets the expiry '
+        'window rather than expiring on the original schedule', () async {
+      final net = InMemoryNetwork();
+      final activityExpiry = const Duration(milliseconds: 700);
+      final containerA = await _buildContainer(
+        net.node('A'),
+        activityExpiry: activityExpiry,
+      );
+      final containerB = await _buildContainer(
+        net.node('B'),
+        activityExpiry: activityExpiry,
+      );
+
+      final systemA = await containerA.read(chatSystemProvider.future);
+      final systemB = await containerB.read(chatSystemProvider.future);
+      final aId = await systemA.identity.deviceId;
+      final bId = await systemB.identity.deviceId;
+
+      net.link('A', 'B');
+      await settle();
+
+      final events = <PeerActivity>[];
+      containerB.listen(
+        peerActivityProvider(aId.hex),
+        (_, next) => next.whenData(events.add),
+      );
+      await settle();
+      expect(events, [PeerActivity.stopped]);
+
+      await systemA.chatService.sendActivityStatus(bId, PeerActivity.typing);
+      await settle();
+      expect(events, [PeerActivity.stopped, PeerActivity.typing]);
+
+      // Resend a DIFFERENT non-stopped kind well before the first window
+      // would have expired (comfortably inside activityExpiry, but well
+      // past settle()'s own overhead): this must cancel+rearm the timer,
+      // not stack a second `stopped` emission from the original schedule.
+      await Future<void>.delayed(activityExpiry ~/ 3);
+      await systemA.chatService.sendActivityStatus(bId, PeerActivity.recording);
+      await settle();
+      expect(events, [
+        PeerActivity.stopped,
+        PeerActivity.typing,
+        PeerActivity.recording,
+      ]);
+
+      // Polls (rather than a fixed delay) for the rearmed timer's eventual
+      // expiry, so the test is neither flaky nor slower than necessary.
+      await _waitUntil(() => events.length > 3);
+
+      expect(events.last, PeerActivity.stopped);
+      // Exactly two `stopped`s total: the initial seed value and this one
+      // synthesized expiry -- the original (superseded) timer from the
+      // first `typing` never fired a second, premature one.
+      expect(events.where((e) => e == PeerActivity.stopped).length, 2);
+      expect(events.length, 4);
     });
   });
 }
