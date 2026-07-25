@@ -8,6 +8,7 @@ import 'package:share_plus/share_plus.dart';
 
 import '../../app/providers.dart';
 import '../../data/app_database.dart' hide Contact;
+import '../../data/file_storage.dart';
 import '../media/media_viewer_screen.dart';
 
 /// Renders one `kind:'file'` chat message -- the file-attachment
@@ -59,6 +60,12 @@ class FileCard extends ConsumerWidget {
     final rowAsync = fileId == null
         ? const AsyncValue<FileRow?>.data(null)
         : ref.watch(fileTransferProgressProvider(fileId));
+    // The stored `localPath` (if any) is a RELATIVE path (or a legacy
+    // absolute one) -- every disk-touching use below must resolve it
+    // through the CURRENT FileStorage first (see FileStorage.resolve's
+    // doc). `null` here just means chatSystemProvider hasn't finished
+    // composing yet (transient) -- see fileStorageProvider's doc.
+    final fs = ref.watch(fileStorageProvider);
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
@@ -91,7 +98,7 @@ class FileCard extends ConsumerWidget {
                     case 'transferring':
                       return _transferring(context, ref, row, textColor);
                     case 'complete':
-                      return _complete(context, row, textColor, colorScheme);
+                      return _complete(context, row, textColor, colorScheme, fs);
                     case 'failed':
                     case 'cancelled':
                       return _failed(row, textColor, colorScheme);
@@ -181,11 +188,17 @@ class FileCard extends ConsumerWidget {
     FileRow row,
     Color textColor,
     ColorScheme colorScheme,
+    FileStorage? fs,
   ) {
     final localPath = row.localPath;
-    final showThumbnail = row.mime.startsWith('image/') && localPath != null;
-    final viewable =
-        localPath != null && viewerKindFor(row.mime) != ViewerKind.unsupported;
+    // Resolved (absolute, currently-valid) path -- null whenever there is
+    // no stored path OR fs isn't ready yet (see fileStorageProvider's doc).
+    final resolvedPath = (localPath != null && fs != null)
+        ? fs.resolve(localPath)
+        : null;
+    final showThumbnail = row.mime.startsWith('image/') && resolvedPath != null;
+    final viewable = resolvedPath != null &&
+        viewerKindFor(row.mime) != ViewerKind.unsupported;
 
     final content = Row(
       mainAxisSize: MainAxisSize.min,
@@ -195,7 +208,7 @@ class FileCard extends ConsumerWidget {
             key: Key('file-card-thumb-${message.id}'),
             borderRadius: BorderRadius.circular(8),
             child: Image.file(
-              File(localPath),
+              File(resolvedPath),
               width: 160,
               height: 160,
               fit: BoxFit.cover,
@@ -224,7 +237,7 @@ class FileCard extends ConsumerWidget {
           ),
         ),
         const SizedBox(width: 8),
-        if (row.localPath != null)
+        if (resolvedPath != null)
           // Builder so the onPressed closure can read the SHARE BUTTON's own
           // render box for the popover anchor below.
           Builder(
@@ -246,7 +259,7 @@ class FileCard extends ConsumerWidget {
                 unawaited(
                   SharePlus.instance.share(
                     ShareParams(
-                      files: [XFile(row.localPath!)],
+                      files: [XFile(resolvedPath)],
                       sharePositionOrigin: origin,
                     ),
                   ),
@@ -273,7 +286,7 @@ class FileCard extends ConsumerWidget {
         Navigator.of(context).push(
           MaterialPageRoute<void>(
             builder: (_) => MediaViewerScreen(
-              path: localPath,
+              path: resolvedPath,
               mime: row.mime,
               name: row.name,
             ),

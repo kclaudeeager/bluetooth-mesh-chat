@@ -187,15 +187,17 @@ void main() {
 
   group('tapping the stub burns, opens the viewer, and consumes on pop', () {
     late Directory tempDir;
+    late FileStorage storage;
     late AppDatabase db;
     late _FakeFileRepository repo;
     late _FakeJanitor janitor;
 
     setUp(() {
       tempDir = Directory.systemTemp.createTempSync('view_once_bubble_test_');
+      storage = FileStorage(tempDir);
       db = AppDatabase(NativeDatabase.memory());
       repo = _FakeFileRepository(db);
-      janitor = _FakeJanitor(repo, FileStorage(tempDir));
+      janitor = _FakeJanitor(repo, storage);
     });
 
     tearDown(() async {
@@ -204,29 +206,50 @@ void main() {
     });
 
     testWidgets(
-        'first tap burns exactly once, pushes MediaViewerScreen with '
-        'allowSave:false (no save/share affordance), and consumes the file '
-        'once popped; a second tap on the still-unburned-in-this-fixture '
-        'stub is a no-op (double-tap gate)', (tester) async {
-      final png = File('${tempDir.path}/photo.png')
+        'first tap burns exactly once, pushes MediaViewerScreen (allowSave: '
+        'false) showing the RESOLVED image, and consumes the file once '
+        'popped; a second tap on the still-unburned-in-this-fixture stub is '
+        'a no-op (double-tap gate)', (tester) async {
+      // Written via FileStorage so `localPath` is the STORED (relative)
+      // form, exactly as a real received view-once row persists it -- the
+      // bubble must resolve() it back onto the current baseDir to open.
+      // Write SYNC (not async storage.saveBytes): async File I/O in a test
+      // body outside tester.runAsync never completes under flutter_test's
+      // fake-async zone and hangs the test. `stored` is still the STORED
+      // (relative) form a real received view-once row persists, so the
+      // bubble must resolve() it back onto the current baseDir to open.
+      final stored = storage.relativePathFor(id: fileId, name: 'photo.png');
+      File(storage.resolve(stored))
+        ..createSync(recursive: true)
         ..writeAsBytesSync(_pngBytes);
       repo.results = [true, false];
 
       await pump(
         tester,
-        row: row(localPath: png.path),
+        row: row(localPath: stored),
         isMine: false,
         overrides: [
           fileRepositoryProvider.overrideWith((ref) async => repo),
           viewOnceJanitorProvider.overrideWith((ref) async => janitor),
+          fileStorageProvider.overrideWithValue(storage),
         ],
       );
+      // A second pump so the async fileStorageProvider resolves and the
+      // stub's onTap is wired up (see ViewOnceBubble: onTap is null until
+      // fs is ready).
+      await tester.pump();
 
       await tester.tap(find.byKey(const Key('view-once-stub-$messageId')));
-      await tester.pumpAndSettle();
+      // Plain pumps, not pumpAndSettle: the pushed viewer renders a real
+      // Image.file whose async decode never completes under the test clock,
+      // so pumpAndSettle would spin forever (see file_card_test's note).
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
 
       expect(repo.markViewedCalls, 1);
       expect(find.byKey(const Key('media-viewer')), findsOneWidget);
+      // The viewer opened on the RESOLVED path -- the image widget renders.
+      expect(find.byKey(const Key('media-viewer-image')), findsOneWidget);
       // allowSave:false -- neither save nor share affordance rendered.
       expect(find.byKey(const Key('media-viewer-save')), findsNothing);
       expect(find.byKey(const Key('media-viewer-share')), findsNothing);
@@ -234,15 +257,19 @@ void main() {
       expect(janitor.consumedIds, isEmpty);
 
       await tester.pageBack();
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
 
       expect(janitor.consumedIds, [fileId]);
-      expect(janitor.consumedPaths, [png.path]);
+      // The janitor is handed the STORED (unresolved) value -- it resolves
+      // internally (see ViewOnceJanitor.consume) -- so this stays relative.
+      expect(janitor.consumedPaths, [stored]);
 
       // Second tap: markViewed's atomic gate says no this time (scripted
       // via repo.results) -- no second viewer push, no second consume.
       await tester.tap(find.byKey(const Key('view-once-stub-$messageId')));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
 
       expect(repo.markViewedCalls, 2);
       expect(find.byKey(const Key('media-viewer')), findsNothing);

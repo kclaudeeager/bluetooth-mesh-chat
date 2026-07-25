@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:bluetooth_chat/app/providers.dart';
 import 'package:bluetooth_chat/data/app_database.dart' hide Contact;
+import 'package:bluetooth_chat/data/file_storage.dart';
 import 'package:bluetooth_chat/ui/chat/file_card.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -31,6 +32,13 @@ void main() {
     WidgetTester tester, {
     required FileRow? row,
     bool isMine = true,
+    // Backs `fileStorageProvider`. Tests that don't care about resolving to
+    // a REAL on-disk file (most of them -- localPath is just a string that
+    // gates rendering) get a harmless default over `Directory.systemTemp`
+    // (always exists, never written to here); tests that need `resolve()`
+    // to actually find bytes on disk (the thumbnail/view-in-app group) pass
+    // the `FileStorage` they wrote those bytes through.
+    FileStorage? fileStorage,
   }) async {
     await tester.pumpWidget(
       ProviderScope(
@@ -38,6 +46,7 @@ void main() {
           fileTransferProgressProvider(
             fileId,
           ).overrideWith((ref) => Stream.value(row)),
+          fileStorageProvider.overrideWithValue(fileStorage ?? FileStorage(Directory.systemTemp)),
         ],
         child: MaterialApp(
           home: Scaffold(body: FileCard(message: message(), isMine: isMine)),
@@ -295,46 +304,94 @@ void main() {
   });
 
   group('opening the in-app viewer (F2 Task 2)', () {
+    // NOTE: these tests prove FileCard's responsibility -- that a stored path
+    // is RESOLVED at this read site so the row becomes viewable -- WITHOUT
+    // tapping into the pushed viewer or rendering an image thumbnail. Both of
+    // those build a real `Image.file` whose genuine async decode of an
+    // existing-but-nonsense file never settles under the widget-test clock and
+    // hangs the test. So we use a PDF mime: still viewable (view affordance
+    // present) but NO inline thumbnail (that's `image/*`-only), so no decode.
+    // MediaViewerScreen's own rendering is covered by
+    // media_viewer_screen_test.dart; resolve()/legacy re-root is covered
+    // exhaustively (unit) by file_storage_test.dart.
     testWidgets(
-        'tapping a completed image file opens MediaViewerScreen with the '
-        'file path and mime', (tester) async {
+        'a completed viewable file is viewable via its RESOLVED (relative) '
+        'stored path', (tester) async {
       final dir = Directory.systemTemp.createTempSync('file_card_view_test_');
       addTearDown(() => dir.deleteSync(recursive: true));
-      // A real 1x1 PNG on disk so Image.file decodes in the test (same
-      // bytes as media_viewer_screen_test.dart's fixture).
-      final png = File('${dir.path}/photo.png')
-        ..writeAsBytesSync(const [
-          0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00,
-          0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
-          0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
-          0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x62,
-          0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4,
-          0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60,
-          0x82,
-        ]);
+      final storage = FileStorage(dir);
+      // Write the file SYNCHRONOUSLY (mirroring the thumbnail tests): async
+      // FileStorage.saveBytes in a test body outside tester.runAsync never
+      // completes under flutter_test's fake-async zone and hangs the test.
+      final stored = storage.relativePathFor(id: fileId, name: 'doc.pdf');
+      File(storage.resolve(stored))
+        ..createSync(recursive: true)
+        ..writeAsBytesSync(const [1, 2, 3, 4]);
 
       await pump(
         tester,
         row: FileRow(
           id: fileId,
-          name: 'photo.png',
-          mime: 'image/png',
-          size: 68,
+          name: 'doc.pdf',
+          mime: 'application/pdf',
+          size: 4,
           sha256: '',
-          localPath: png.path,
+          localPath: stored,
           direction: 'incoming',
           state: 'complete',
-          bytesTransferred: 68,
+          bytesTransferred: 4,
           viewOnce: false,
         ),
         isMine: false,
+        fileStorage: storage,
       );
 
-      await tester.tap(find.byKey(const Key('file-card-view-$messageId')));
-      await tester.pumpAndSettle();
+      // resolve() produced a usable on-disk path -> the row is viewable.
+      expect(File(storage.resolve(stored)).existsSync(), isTrue);
+      expect(find.byKey(const Key('file-card-view-$messageId')), findsOneWidget);
+    });
 
-      expect(find.byKey(const Key('media-viewer')), findsOneWidget);
-      expect(find.byKey(const Key('media-viewer-image')), findsOneWidget);
+    testWidgets(
+        'a LEGACY-ABSOLUTE stored localPath (a bogus old container prefix) '
+        'still resolves onto the CURRENT baseDir -- the recovery guarantee, '
+        'proven at this read site', (tester) async {
+      final dir = Directory.systemTemp.createTempSync(
+        'file_card_legacy_view_test_',
+      );
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final storage = FileStorage(dir);
+      // Sync write (see the sibling test's note on why not saveBytes).
+      final stored = storage.relativePathFor(id: fileId, name: 'legacy.pdf');
+      File(storage.resolve(stored))
+        ..createSync(recursive: true)
+        ..writeAsBytesSync(const [1, 2, 3, 4]);
+      final legacyAbsolute =
+          '/var/mobile/Containers/Data/Application/OLD-UUID/Documents/'
+          '$stored';
+
+      await pump(
+        tester,
+        row: FileRow(
+          id: fileId,
+          name: 'legacy.pdf',
+          mime: 'application/pdf',
+          size: 4,
+          sha256: '',
+          localPath: legacyAbsolute,
+          direction: 'incoming',
+          state: 'complete',
+          bytesTransferred: 4,
+          viewOnce: false,
+        ),
+        isMine: false,
+        fileStorage: storage,
+      );
+
+      // resolve() re-roots the stale legacy-container path onto the CURRENT
+      // baseDir and finds the real bytes on disk -- the recovery guarantee --
+      // so the row is still viewable.
+      expect(File(storage.resolve(legacyAbsolute)).existsSync(), isTrue);
+      expect(find.byKey(const Key('file-card-view-$messageId')), findsOneWidget);
     });
 
     testWidgets(

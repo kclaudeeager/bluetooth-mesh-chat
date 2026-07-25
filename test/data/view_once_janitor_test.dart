@@ -62,11 +62,11 @@ void main() {
         bytes: Uint8List.fromList([1, 2, 3]),
       );
       await repo.setLocalPath(hex, path);
-      expect(File(path).existsSync(), isTrue);
+      expect(File(storage.resolve(path)).existsSync(), isTrue);
 
       await janitor.consume(hex, localPath: path);
 
-      expect(File(path).existsSync(), isFalse);
+      expect(File(storage.resolve(path)).existsSync(), isFalse);
       expect((await repo.byId(hex))!.localPath, isNull);
     });
 
@@ -83,7 +83,35 @@ void main() {
 
       await janitor.consume(hex);
 
-      expect(File(path).existsSync(), isFalse);
+      expect(File(storage.resolve(path)).existsSync(), isFalse);
+      expect((await repo.byId(hex))!.localPath, isNull);
+    });
+
+    test(
+        'consume(localPath: <legacy-absolute>) resolves onto the CURRENT '
+        'baseDir before deleting -- proves the recovery guarantee at this '
+        'read site', () async {
+      final id = fileId(5);
+      final hex = FileRepository.hexOf(id);
+      await repo.upsert(progressOf(id: id, name: 'legacy.jpg'));
+      // Fabricate the file exactly where saveBytes/pathFor would put it
+      // under the CURRENT tempDir, then point the row at a LEGACY-ABSOLUTE
+      // path from a bogus OLD container -- simulating a stale iOS
+      // container-UUID prefix from a previous install (see
+      // FileStorage.resolve's doc).
+      final currentPath = await storage.saveBytes(
+        id: hex,
+        name: 'legacy.jpg',
+        bytes: Uint8List.fromList([7, 7, 7]),
+      );
+      final legacyAbsolute =
+          '/var/mobile/Containers/Data/Application/OLD-UUID/Documents/'
+          '$currentPath';
+      expect(File(storage.resolve(currentPath)).existsSync(), isTrue);
+
+      await janitor.consume(hex, localPath: legacyAbsolute);
+
+      expect(File(storage.resolve(currentPath)).existsSync(), isFalse);
       expect((await repo.byId(hex))!.localPath, isNull);
     });
 
@@ -127,11 +155,11 @@ void main() {
       );
       await repo.setLocalPath(hex, path);
       await repo.markViewed(hex, 1000);
-      expect(File(path).existsSync(), isTrue);
+      expect(File(storage.resolve(path)).existsSync(), isTrue);
 
       await janitor.sweep();
 
-      expect(File(path).existsSync(), isFalse);
+      expect(File(storage.resolve(path)).existsSync(), isFalse);
       expect((await repo.byId(hex))!.localPath, isNull);
     });
 
@@ -149,14 +177,17 @@ void main() {
         name: 'orphan.jpg',
         bytes: Uint8List.fromList([9, 9]),
       );
-      expect(storage.pathFor(id: hex, name: 'orphan.jpg'), path);
-      expect(File(path).existsSync(), isTrue);
+      // `pathFor` is the deterministic ABSOLUTE location saveBytes actually
+      // wrote to; `path` is the RELATIVE stored form -- resolve() bridges
+      // them (see FileStorage's doc).
+      expect(storage.pathFor(id: hex, name: 'orphan.jpg'), storage.resolve(path));
+      expect(File(storage.resolve(path)).existsSync(), isTrue);
       // Row deliberately has no localPath recorded -- fabricated crash.
       expect((await repo.byId(hex))!.localPath, isNull);
 
       await janitor.sweep();
 
-      expect(File(path).existsSync(), isFalse);
+      expect(File(storage.resolve(path)).existsSync(), isFalse);
     });
 
     test('handles both categories together and leaves unrelated rows alone',
@@ -197,12 +228,12 @@ void main() {
 
       await janitor.sweep();
 
-      expect(File(viewedPath).existsSync(), isFalse);
+      expect(File(storage.resolve(viewedPath)).existsSync(), isFalse);
       expect((await repo.byId(viewedHex))!.localPath, isNull);
 
-      expect(File(orphanPath).existsSync(), isFalse);
+      expect(File(storage.resolve(orphanPath)).existsSync(), isFalse);
 
-      expect(File(livePath).existsSync(), isTrue);
+      expect(File(storage.resolve(livePath)).existsSync(), isTrue);
       expect((await repo.byId(liveHex))!.localPath, livePath);
     });
 

@@ -80,6 +80,15 @@ class ViewOnceBubble extends ConsumerWidget {
         ? colorScheme.onPrimaryContainer
         : colorScheme.onSurface;
 
+    // The stored `localPath` (if any) is a RELATIVE path (or a legacy
+    // absolute one) -- must resolve it through the CURRENT FileStorage
+    // before handing it to the viewer. `null` here just means
+    // chatSystemProvider hasn't finished composing yet (transient) -- see
+    // fileStorageProvider's doc; the stub still renders as tappable (the
+    // row itself already implies a local file exists), it just doesn't
+    // wire up `onTap` until fs is ready.
+    final fs = ref.watch(fileStorageProvider);
+
     final Key stubKey;
     final String label;
     final IconData icon;
@@ -97,31 +106,39 @@ class ViewOnceBubble extends ConsumerWidget {
       stubKey = Key('view-once-stub-${message.id}');
       label = 'View once';
       icon = Icons.timer_outlined;
-      final path = row.localPath!;
-      onTap = () async {
-        final repo = await ref.read(fileRepositoryProvider.future);
-        if (!context.mounted) return;
-        final burned = await repo.markViewed(
-          row.id,
-          DateTime.now().millisecondsSinceEpoch,
-        );
-        if (!burned) return;
-        if (!context.mounted) return;
-        await Navigator.of(context).push<void>(
-          MaterialPageRoute<void>(
-            builder: (_) => MediaViewerScreen(
-              path: path,
-              mime: row.mime,
-              name: row.name,
-              allowSave: false,
+      if (fs != null) {
+        // Captured before navigating away, since the row's `localPath` is
+        // about to be cleared -- the STORED (unresolved) form, so the
+        // viewer gets the RESOLVED absolute path but the janitor (which
+        // resolves internally against its own FileStorage, see
+        // ViewOnceJanitor.consume's doc) gets the original stored value.
+        final stored = row.localPath!;
+        final resolved = fs.resolve(stored);
+        onTap = () async {
+          final repo = await ref.read(fileRepositoryProvider.future);
+          if (!context.mounted) return;
+          final burned = await repo.markViewed(
+            row.id,
+            DateTime.now().millisecondsSinceEpoch,
+          );
+          if (!burned) return;
+          if (!context.mounted) return;
+          await Navigator.of(context).push<void>(
+            MaterialPageRoute<void>(
+              builder: (_) => MediaViewerScreen(
+                path: resolved,
+                mime: row.mime,
+                name: row.name,
+                allowSave: false,
+              ),
             ),
-          ),
-        );
-        if (!context.mounted) return;
-        final janitor = await ref.read(viewOnceJanitorProvider.future);
-        if (!context.mounted) return;
-        await janitor.consume(row.id, localPath: path);
-      };
+          );
+          if (!context.mounted) return;
+          final janitor = await ref.read(viewOnceJanitorProvider.future);
+          if (!context.mounted) return;
+          await janitor.consume(row.id, localPath: stored);
+        };
+      }
     } else {
       stubKey = Key('view-once-unavailable-${message.id}');
       label = 'No longer available';

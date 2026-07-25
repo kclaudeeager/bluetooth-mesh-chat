@@ -196,7 +196,8 @@ void main() {
     expect(bRow.localPath, isNotNull);
     expect(bRow.bytesTransferred, bytes.length);
 
-    final onDisk = await File(bRow.localPath!).readAsBytes();
+    final onDisk = await File(b.fileStorage.resolve(bRow.localPath!))
+        .readAsBytes();
     expect(onDisk, equals(bytes));
 
     // A: persisted row also reached complete.
