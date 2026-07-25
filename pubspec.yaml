@@ -55,6 +55,7 @@ dependencies:
   network_info_plus: ^8.2.1
   video_player: ^2.11.1
   pdfx: ^2.9.2
+  gal: ^2.3.2
 
 dev_dependencies:
   flutter_test:

@@ -6,6 +6,7 @@ list(APPEND FLUTTER_PLUGIN_LIST
   bluetooth_low_energy_windows
   file_selector_windows
   flutter_secure_storage_windows
+  gal
   pdfx
   permission_handler_windows
   record_windows

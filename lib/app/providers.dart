@@ -53,6 +53,7 @@ import '../data/file_storage.dart';
 import '../data/message_repository.dart';
 import '../services/chat_service.dart';
 import '../services/identity_store.dart';
+import '../services/media_saver.dart';
 import '../services/permissions.dart';
 import '../services/voice_player.dart';
 import '../services/voice_recorder.dart';
@@ -298,6 +299,10 @@ final voicePlayerProvider = Provider<VoicePlayer>((ref) {
   ref.onDispose(() => unawaited(player.dispose()));
   return player;
 });
+
+/// Saves media files to the OS photo library (see [MediaSaver]). Widget
+/// tests override this with `FakeMediaSaver`.
+final mediaSaverProvider = Provider<MediaSaver>((ref) => GalMediaSaver());
 
 /// The injectable LAN/hotspot IPv4 address detector (see `lib/web_share/
 /// network_address.dart`) backing the "Share to anyone" (Wi-Fi + QR) flow.

@@ -1,9 +1,13 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pdfx/pdfx.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:video_player/video_player.dart';
+
+import '../../app/providers.dart';
 
 /// Which in-app viewer (if any) can render a file of a given mime type.
 enum ViewerKind { image, video, pdf, unsupported }
@@ -52,6 +56,41 @@ class MediaViewerScreen extends ConsumerWidget {
         backgroundColor: Colors.black,
         foregroundColor: Colors.white,
         title: Text(name, overflow: TextOverflow.ellipsis),
+        actions: [
+          if (allowSave) ...[
+            if (viewerKindFor(mime) == ViewerKind.image ||
+                viewerKindFor(mime) == ViewerKind.video)
+              IconButton(
+                key: const Key('media-viewer-save'),
+                icon: const Icon(Icons.download),
+                tooltip: 'Save to Photos',
+                onPressed: () => _save(context, ref),
+              ),
+            Builder(
+              builder: (buttonContext) => IconButton(
+                key: const Key('media-viewer-share'),
+                icon: const Icon(Icons.ios_share),
+                tooltip: 'Share',
+                onPressed: () {
+                  // Same iPad-popover anchoring as FileCard's share button.
+                  final box =
+                      buttonContext.findRenderObject() as RenderBox?;
+                  final origin = (box != null && box.hasSize)
+                      ? box.localToGlobal(Offset.zero) & box.size
+                      : null;
+                  unawaited(
+                    SharePlus.instance.share(
+                      ShareParams(
+                        files: [XFile(path)],
+                        sharePositionOrigin: origin,
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        ],
       ),
       body: switch (viewerKindFor(mime)) {
         ViewerKind.image => Center(
@@ -71,6 +110,27 @@ class MediaViewerScreen extends ConsumerWidget {
         ViewerKind.unsupported => _unsupported(),
       },
     );
+  }
+
+  Future<void> _save(BuildContext context, WidgetRef ref) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final saver = ref.read(mediaSaverProvider);
+    try {
+      if (viewerKindFor(mime) == ViewerKind.video) {
+        await saver.saveVideo(path);
+      } else {
+        await saver.saveImage(path);
+      }
+      messenger.showSnackBar(
+        const SnackBar(content: Text('Saved to Photos')),
+      );
+    } catch (_) {
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text("Couldn't save — check Photos permission"),
+        ),
+      );
+    }
   }
 
   Widget _unsupported() {
