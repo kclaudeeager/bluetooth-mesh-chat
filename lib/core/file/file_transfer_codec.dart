@@ -22,8 +22,23 @@ void _checkFileId(Uint8List fileId) {
 
 // ---------------------------------------------------------------------------
 // FILE_OFFER — fileId(16) ‖ size(8 LE) ‖ sha256(32) ‖ nameLen(2 LE) ‖
-//              utf8(name) ‖ mimeLen(2 LE) ‖ utf8(mime)
+//              utf8(name) ‖ mimeLen(2 LE) ‖ utf8(mime) ‖ [flags(1)]
+//
+// The trailing flags byte is OPTIONAL (mirrors FILE_CANCEL's optional
+// reason byte): the encoder emits it only when the computed flags value is
+// non-zero, so an offer with no flags set is byte-identical to the
+// pre-flags wire format — critical for mixed-version compatibility. The
+// decoder accepts either the exact `mimeEnd` length (flags = 0) or
+// `mimeEnd + 1` (flags = the trailing byte); any other length throws, same
+// as before this byte existed. Unknown bits in the flags byte are silently
+// ignored on decode — a future MUST-understand flag needs its own
+// mechanism (e.g. a version bump or a dedicated field), not a new bit here.
 // ---------------------------------------------------------------------------
+
+/// Bit flags carried in FILE_OFFER's optional trailing flags byte.
+abstract final class FileOfferFlags {
+  static const int viewOnce = 0x01;
+}
 
 class FileOffer {
   final Uint8List fileId;
@@ -31,6 +46,7 @@ class FileOffer {
   final String mime;
   final int size;
   final Uint8List sha256;
+  final bool viewOnce;
 
   FileOffer({
     required Uint8List fileId,
@@ -38,6 +54,7 @@ class FileOffer {
     required this.mime,
     required this.size,
     required Uint8List sha256,
+    this.viewOnce = false,
   })  : fileId = Uint8List.fromList(fileId),
         sha256 = Uint8List.fromList(sha256) {
     _checkFileId(this.fileId);
@@ -62,8 +79,12 @@ Uint8List encodeOffer(FileOffer offer) {
   if (mimeBytes.length > 0xFFFF) {
     throw ArgumentError('mime too long: ${mimeBytes.length} bytes');
   }
-  final out = Uint8List(
-      _offerFixedPrefixLength + nameBytes.length + 2 + mimeBytes.length);
+  final flags = offer.viewOnce ? FileOfferFlags.viewOnce : 0;
+  final out = Uint8List(_offerFixedPrefixLength +
+      nameBytes.length +
+      2 +
+      mimeBytes.length +
+      (flags != 0 ? 1 : 0));
   final bd = ByteData.sublistView(out);
   var o = 0;
   out.setRange(o, o + 16, offer.fileId);
@@ -79,6 +100,10 @@ Uint8List encodeOffer(FileOffer offer) {
   bd.setUint16(o, mimeBytes.length, Endian.little);
   o += 2;
   out.setRange(o, o + mimeBytes.length, mimeBytes);
+  o += mimeBytes.length;
+  if (flags != 0) {
+    out[o] = flags;
+  }
   return out;
 }
 
@@ -105,9 +130,10 @@ FileOffer decodeOffer(Uint8List bytes) {
   final mimeLen = bd.getUint16(nameEnd, Endian.little);
   final mimeStart = nameEnd + 2;
   final mimeEnd = mimeStart + mimeLen;
-  if (bytes.length != mimeEnd) {
+  if (bytes.length != mimeEnd && bytes.length != mimeEnd + 1) {
     throw PacketFormatException(
-        'file offer length mismatch: expected $mimeEnd, have ${bytes.length}');
+        'file offer length mismatch: expected $mimeEnd or ${mimeEnd + 1}, '
+        'have ${bytes.length}');
   }
   final String mime;
   try {
@@ -115,12 +141,14 @@ FileOffer decodeOffer(Uint8List bytes) {
   } on FormatException {
     throw PacketFormatException('file offer mime is not valid UTF-8');
   }
+  final flags = bytes.length == mimeEnd + 1 ? bytes[mimeEnd] : 0;
   return FileOffer(
     fileId: fileId,
     name: name,
     mime: mime,
     size: size,
     sha256: sha256,
+    viewOnce: flags & FileOfferFlags.viewOnce != 0,
   );
 }
 
