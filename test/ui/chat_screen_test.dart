@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:bluetooth_chat/app/preferences.dart';
 import 'package:bluetooth_chat/app/providers.dart';
 import 'package:bluetooth_chat/core/file/file_transfer_service.dart';
 import 'package:bluetooth_chat/core/identity/device_id.dart';
@@ -54,6 +55,7 @@ class _SpyChatService extends ChatService {
   String? lastFileDmMime;
   Uint8List? lastFileDmBytes;
   int? lastFileDmDurationMs;
+  bool? lastFileDmViewOnce;
   int sendFileDmCallCount = 0;
 
   @override
@@ -76,6 +78,7 @@ class _SpyChatService extends ChatService {
     required String mime,
     required Uint8List bytes,
     int? durationMs,
+    bool viewOnce = false,
   }) async {
     sendFileDmCallCount++;
     lastFileDmTo = to;
@@ -83,7 +86,16 @@ class _SpyChatService extends ChatService {
     lastFileDmMime = mime;
     lastFileDmBytes = bytes;
     lastFileDmDurationMs = durationMs;
+    lastFileDmViewOnce = viewOnce;
   }
+}
+
+/// Test override for [viewOnceDefaultProvider] (F5 Task 5) that's simply
+/// pinned `true`, regardless of `SharedPreferences` state -- avoids needing
+/// a real `sharedPreferencesProvider` override just to flip this one pref.
+class _AlwaysTrueViewOnceDefault extends ViewOnceDefaultNotifier {
+  @override
+  bool build() => true;
 }
 
 Future<_SpyChatService> _buildSpy() async {
@@ -632,11 +644,61 @@ void main() {
       expect(spy.lastFileDmMime, 'audio/mp4');
       expect(spy.lastFileDmName, endsWith('.m4a'));
       expect(spy.lastFileDmDurationMs, 3000);
+      // F5 Task 5: viewOnceDefaultProvider defaults to false (no override
+      // here), so a voice note sends as a normal (non-view-once) file.
+      expect(spy.lastFileDmViewOnce, isFalse);
       // Preview row gone, temp file cleaned up, normal input row back.
       expect(find.byKey(const Key('chat-voice-preview')), findsNothing);
       expect(fakeRecorder.deleteFileCallCount, 1);
       expect(fakeRecorder.lastDeletedPath, fakeRecorder.stopPath);
       expect(find.byKey(const Key('chat-mic-button')), findsOneWidget);
+
+      await settleDriftWatchTeardown(tester);
+    });
+
+    testWidgets(
+        'F5 Task 5: with viewOnceDefaultProvider overridden true, sending a '
+        'voice note dispatches sendFileDm with viewOnce: true', (tester) async {
+      final recordedBytes = Uint8List.fromList([9, 8, 7, 6, 5, 4, 3, 2, 1]);
+      final fakeRecorder = FakeVoiceRecorder(stopBytes: recordedBytes);
+      final spy = await _buildSpy();
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...await testOverrides(),
+            conversationMessagesProvider(
+              conversationId,
+            ).overrideWith((ref) => Stream.value(const <Message>[])),
+            myDeviceIdProvider.overrideWith((ref) async => myId),
+            voiceRecorderProvider.overrideWithValue(fakeRecorder),
+            voicePlayerProvider.overrideWithValue(FakeVoicePlayer()),
+            chatServiceProvider.overrideWith((ref) async => spy),
+            viewOnceDefaultProvider.overrideWith(
+              _AlwaysTrueViewOnceDefault.new,
+            ),
+          ],
+          child: MaterialApp(
+            home: ChatScreen(
+              conversationId: conversationId,
+              title: 'Bob',
+              peerId: peerId,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('chat-mic-button')));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 3));
+      await tester.tap(find.byKey(const Key('chat-recording-stop-button')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('chat-voice-preview-send')));
+      await tester.pump();
+
+      expect(spy.sendFileDmCallCount, 1);
+      expect(spy.lastFileDmViewOnce, isTrue);
 
       await settleDriftWatchTeardown(tester);
     });
@@ -1263,5 +1325,60 @@ void main() {
         await settleDriftWatchTeardown(tester);
       });
     });
+  });
+
+  group('viewOnceForAttachMime (F5 Task 5: _attach view-once gating)', () {
+    test('preferViewOnce: false is always false, regardless of mime', () {
+      expect(
+        viewOnceForAttachMime('image/jpeg', preferViewOnce: false),
+        isFalse,
+      );
+      expect(
+        viewOnceForAttachMime('application/zip', preferViewOnce: false),
+        isFalse,
+      );
+    });
+
+    test(
+      'preferViewOnce: true is true for previewable media mimes '
+      '(image/video/pdf, per viewerKindFor) and any audio/* mime',
+      () {
+        for (final mime in [
+          'image/jpeg',
+          'image/png',
+          'video/mp4',
+          'application/pdf',
+          'audio/mp4',
+          'audio/mpeg',
+        ]) {
+          expect(
+            viewOnceForAttachMime(mime, preferViewOnce: true),
+            isTrue,
+            reason: '$mime should default to view-once',
+          );
+        }
+      },
+    );
+
+    test(
+      'preferViewOnce: true is still false for a plain document '
+      "(e.g. a .zip) -- there's no view-once bubble surface for it",
+      () {
+        expect(
+          viewOnceForAttachMime(
+            'application/zip',
+            preferViewOnce: true,
+          ),
+          isFalse,
+        );
+        expect(
+          viewOnceForAttachMime(
+            'application/octet-stream',
+            preferViewOnce: true,
+          ),
+          isFalse,
+        );
+      },
+    );
   });
 }

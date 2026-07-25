@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -80,6 +81,13 @@ class ChatNode {
     );
     await fileTransfer.start();
     final fileRepository = FileRepository(db);
+    // Mirrors the composition root's `fileTransfer.events` -> `upsert`
+    // wiring (`lib/app/providers.dart`), which this unit-test harness
+    // otherwise has no equivalent of -- needed so a view-once sendFileDm
+    // (which deliberately skips `saveOutgoingCopy`) still gets its sender
+    // row created/kept in sync via the transfer's own progress events, the
+    // same way it works in the real app.
+    fileTransfer.events.listen((p) => unawaited(fileRepository.upsert(p)));
     final fileStorage = fileStorageOverride ??
         FileStorage(
           fileDir ?? Directory.systemTemp.createTempSync('chat_service_test_'),
@@ -779,6 +787,87 @@ void main() {
         final aFileRow = await a.fileRepository.byId(rows.single.fileId!);
         expect(aFileRow, isNotNull);
         expect(aFileRow!.durationMs, 4700);
+      },
+    );
+
+    test(
+      'sendFileDm(viewOnce: true) leaves NO localPath on the sender row '
+      '(no outgoing copy persisted) while still marking the message sent '
+      'and the transfer reaching the recipient',
+      () async {
+        final net = InMemoryNetwork();
+        final a = await ChatNode.create(net, 'A');
+        final b = await ChatNode.create(net, 'B');
+        net.link('A', 'B');
+        await settle();
+
+        final bId = await b.id;
+        final bytes = Uint8List.fromList(List.generate(500, (i) => i % 256));
+
+        await a.chat.sendFileDm(
+          to: bId,
+          name: 'photo.jpg',
+          mime: 'image/jpeg',
+          bytes: bytes,
+          viewOnce: true,
+        );
+        await settle(30);
+
+        final convo = await a.messages.ensureDm(bId);
+        final rows = await a.messagesIn(convo.id);
+        expect(rows, hasLength(1));
+        expect(rows.single.kind, 'file');
+        expect(rows.single.status, 'sent');
+
+        // Sender keeps NO plaintext copy: the row exists (from the transfer
+        // events -> upsert path) and is marked viewOnce, but has no
+        // localPath -- `saveOutgoingCopy`/`fileStorage.saveBytes` must not
+        // have run.
+        final aFileRow = await a.fileRepository.byId(rows.single.fileId!);
+        expect(aFileRow, isNotNull);
+        expect(aFileRow!.viewOnce, isTrue);
+        expect(aFileRow.localPath, isNull);
+
+        // The transfer itself still actually reached B.
+        final fileIdBytes = _hexToBytes(rows.single.fileId!);
+        final bProgress =
+            await _waitForFileComplete(b.fileTransfer, fileIdBytes);
+        expect(bProgress.state, TransferState.complete);
+        expect(bProgress.direction, TransferDirection.incoming);
+      },
+    );
+
+    test(
+      'sendFileDm(viewOnce: true) for a voice note persists durationMs '
+      'on the sender row with no local copy',
+      () async {
+        final net = InMemoryNetwork();
+        final a = await ChatNode.create(net, 'A');
+        final b = await ChatNode.create(net, 'B');
+        net.link('A', 'B');
+        await settle();
+
+        final bId = await b.id;
+
+        await a.chat.sendFileDm(
+          to: bId,
+          name: 'voice-1.m4a',
+          mime: 'audio/mp4',
+          bytes: Uint8List.fromList(List.filled(32, 1)),
+          durationMs: 4700,
+          viewOnce: true,
+        );
+        await settle(30);
+
+        final convo = await a.messages.ensureDm(bId);
+        final rows = await a.messagesIn(convo.id);
+        expect(rows, hasLength(1));
+
+        final aFileRow = await a.fileRepository.byId(rows.single.fileId!);
+        expect(aFileRow, isNotNull);
+        expect(aFileRow!.durationMs, 4700);
+        expect(aFileRow.viewOnce, isTrue);
+        expect(aFileRow.localPath, isNull);
       },
     );
   });

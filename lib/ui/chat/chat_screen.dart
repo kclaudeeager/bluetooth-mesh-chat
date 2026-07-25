@@ -5,11 +5,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 
+import '../../app/preferences.dart';
 import '../../app/providers.dart';
 import '../../core/identity/device_id.dart';
 import '../../data/app_database.dart' hide Contact;
 import '../../services/chat_service.dart' show PeerActivity;
 import '../../services/voice_recorder.dart';
+import '../media/media_viewer_screen.dart' show ViewerKind, viewerKindFor;
 import 'file_card.dart';
 import 'message_bubble.dart';
 import 'voice_message_bubble.dart';
@@ -95,13 +97,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       if (files.isEmpty) return;
       final picked = files.first;
       final bytes = await picked.readAsBytes();
+      final mime = mimeTypeForFileName(picked.name);
 
       final chatService = await ref.read(chatServiceProvider.future);
       await chatService.sendFileDm(
         to: peerId,
         name: picked.name,
-        mime: mimeTypeForFileName(picked.name),
+        mime: mime,
         bytes: bytes,
+        viewOnce: viewOnceForAttachMime(
+          mime,
+          preferViewOnce: ref.read(viewOnceDefaultProvider),
+        ),
       );
     } catch (_) {
       // Mirrors _send's posture: a failure this early (before any message
@@ -149,6 +156,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         name: 'photo-${DateTime.now().millisecondsSinceEpoch}.jpg',
         mime: 'image/jpeg',
         bytes: bytes,
+        viewOnce: ref.read(viewOnceDefaultProvider),
       );
     } catch (_) {
       // Mirrors _attach's posture: a failure this early (before any message
@@ -552,6 +560,7 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
         mime: 'audio/mp4',
         bytes: pending.bytes,
         durationMs: _pendingDuration.inMilliseconds,
+        viewOnce: ref.read(viewOnceDefaultProvider),
       );
     } catch (_) {
       // Mirrors _ChatScreenState._attach's posture: a failure dispatching
@@ -786,6 +795,27 @@ class _ChatErrorState extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Whether a document/media attachment picked via [_ChatScreenState._attach]
+/// should default to view-once, given the F3 preference [preferViewOnce]
+/// (`viewOnceDefaultProvider`, read by the caller).
+///
+/// Camera photos and recorded voice notes ([_ChatScreenState._capturePhoto],
+/// [_ChatScreenState._sendPendingVoice]) are unconditionally media, so they
+/// apply [preferViewOnce] directly with no gating. An arbitrary file picked
+/// via [_ChatScreenState._attach], however, may be a plain document (a
+/// `.zip`, a spreadsheet, ...) that the app has no "burn-on-view" surface
+/// for -- [ViewOnceBubble] only ever renders in place of a viewable/playable
+/// media card. So [mime] only qualifies when it's something the composer can
+/// already preview in place (`viewerKindFor(mime) != .unsupported` --
+/// image/video/pdf) or is audio (`audio/*`, covering an audio file picked as
+/// an attachment rather than recorded); anything else -- plain documents --
+/// is never auto-view-once even when [preferViewOnce] is on.
+bool viewOnceForAttachMime(String mime, {required bool preferViewOnce}) {
+  if (!preferViewOnce) return false;
+  return viewerKindFor(mime) != ViewerKind.unsupported ||
+      mime.startsWith('audio/');
 }
 
 /// Best-effort MIME type from [fileName]'s extension (case-insensitive),

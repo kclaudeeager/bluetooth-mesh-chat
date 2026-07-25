@@ -173,6 +173,49 @@ class FileRepository {
     );
   }
 
+  /// Ensures [id]'s `files` row carries [durationMs] even when the caller
+  /// has no local copy to persist via [saveOutgoingCopy] -- the view-once
+  /// voice-note path in `ChatService.sendFileDm`, which deliberately skips
+  /// [saveOutgoingCopy]/`FileStorage.saveBytes` (no plaintext sender copy)
+  /// but must still get the recorded duration onto the row.
+  ///
+  /// Mirrors [saveOutgoingCopy]'s insert-or-touch-narrow-columns shape and
+  /// its order-independence w.r.t. the `events`->[upsert] listener: if the
+  /// row doesn't exist yet (this call races ahead of [upsert]), the
+  /// `INSERT` branch creates it, seeded with [viewOnce] plus the
+  /// caller-supplied metadata, so it renders correctly even before a
+  /// progress event has arrived; if [upsert] already created the row, the
+  /// `onConflict` branch touches ONLY `durationMs`, leaving
+  /// `state`/`bytesTransferred`/`viewOnce` exactly as the transfer listener
+  /// last left them. Unlike [saveOutgoingCopy], there is no `localPath` to
+  /// write here -- view-once senders keep no plaintext copy at all.
+  Future<void> ensureDurationMs({
+    required String id,
+    required String name,
+    required String mime,
+    required int size,
+    required int durationMs,
+    required bool viewOnce,
+  }) {
+    return _db.into(_db.files).insert(
+          FilesCompanion.insert(
+            id: id,
+            name: name,
+            mime: mime,
+            size: size,
+            sha256: '',
+            direction: 'outgoing',
+            state: 'transferring',
+            durationMs: Value(durationMs),
+            viewOnce: Value(viewOnce),
+          ),
+          onConflict: DoUpdate(
+            (old) => FilesCompanion(durationMs: Value(durationMs)),
+            target: [_db.files.id],
+          ),
+        );
+  }
+
   /// Looks up a single file row by its primary-key [id]. Returns `null` if
   /// no such file exists.
   Future<FileRow?> byId(String id) {

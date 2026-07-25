@@ -242,12 +242,33 @@ class ChatService {
   /// [durationMs], when provided (voice notes), is persisted onto the files
   /// row alongside the outgoing copy so the bubble can show total duration
   /// without probing the audio file.
+  ///
+  /// ## [viewOnce] (F5): sender keeps NO plaintext copy
+  ///
+  /// When [viewOnce] is `true`, the outgoing-copy block above is SKIPPED
+  /// entirely -- neither [fileStorage.saveBytes] nor
+  /// [fileRepository.saveOutgoingCopy] runs, so [bytes] are never written to
+  /// disk outside the encrypted transfer itself and the sender's own `files`
+  /// row never gets a `localPath`. The row still ends up with `viewOnce:
+  /// true` (so the sender's own bubble renders the view-once stub rather
+  /// than a normal file card) via the composition root's
+  /// `fileTransfer.events` -> `FileRepository.upsert` listener, which reads
+  /// `viewOnce` straight off each `TransferProgress` snapshot -- no extra
+  /// write is needed here for that.
+  ///
+  /// For a view-once voice note ([durationMs] non-null), that events-upsert
+  /// path carries no `durationMs` (`TransferProgress` doesn't have the
+  /// field -- see `FileRepository.upsert`'s doc), so it's persisted here via
+  /// [fileRepository.ensureDurationMs] instead of
+  /// [fileRepository.saveOutgoingCopy] -- same idea (order-independent
+  /// w.r.t. the events listener) but without ever touching `localPath`.
   Future<void> sendFileDm({
     required DeviceId to,
     required String name,
     required String mime,
     required Uint8List bytes,
     int? durationMs,
+    bool viewOnce = false,
   }) async {
     final selfId = await _self();
     final convo = await messages.ensureDm(to);
@@ -256,6 +277,7 @@ class ChatService {
       name: name,
       mime: mime,
       bytes: bytes,
+      viewOnce: viewOnce,
     );
     final fileId = FileRepository.hexOf(handle.fileId);
     await messages.appendOutgoing(
@@ -267,32 +289,58 @@ class ChatService {
       id: fileId,
     );
 
-    // Best-effort: this local replay copy is a nice-to-have (see the class
-    // doc above), NOT part of the actual encrypted transfer -- a failure
-    // here (e.g. disk full/IO error writing the sender's own copy) must
-    // never strand the message row at 'sending' by propagating past the
-    // markStatus call below.
-    try {
-      final localPath = await fileStorage.saveBytes(
-        id: fileId,
-        name: name,
-        bytes: bytes,
-      );
-      await fileRepository.saveOutgoingCopy(
-        id: fileId,
-        name: name,
-        mime: mime,
-        size: bytes.length,
-        localPath: localPath,
-        durationMs: durationMs,
-      );
-    } catch (e, st) {
-      developer.log(
-        'ChatService: failed to persist outgoing copy for $fileId: $e',
-        name: 'ChatService',
-        error: e,
-        stackTrace: st,
-      );
+    if (viewOnce) {
+      // No plaintext sender copy -- see the [viewOnce] doc above. Voice
+      // notes still need their duration persisted, since the events-upsert
+      // path (TransferProgress) carries no durationMs field.
+      if (durationMs != null) {
+        try {
+          await fileRepository.ensureDurationMs(
+            id: fileId,
+            name: name,
+            mime: mime,
+            size: bytes.length,
+            durationMs: durationMs,
+            viewOnce: true,
+          );
+        } catch (e, st) {
+          developer.log(
+            'ChatService: failed to persist view-once durationMs for '
+            '$fileId: $e',
+            name: 'ChatService',
+            error: e,
+            stackTrace: st,
+          );
+        }
+      }
+    } else {
+      // Best-effort: this local replay copy is a nice-to-have (see the
+      // class doc above), NOT part of the actual encrypted transfer -- a
+      // failure here (e.g. disk full/IO error writing the sender's own
+      // copy) must never strand the message row at 'sending' by
+      // propagating past the markStatus call below.
+      try {
+        final localPath = await fileStorage.saveBytes(
+          id: fileId,
+          name: name,
+          bytes: bytes,
+        );
+        await fileRepository.saveOutgoingCopy(
+          id: fileId,
+          name: name,
+          mime: mime,
+          size: bytes.length,
+          localPath: localPath,
+          durationMs: durationMs,
+        );
+      } catch (e, st) {
+        developer.log(
+          'ChatService: failed to persist outgoing copy for $fileId: $e',
+          name: 'ChatService',
+          error: e,
+          stackTrace: st,
+        );
+      }
     }
 
     // Move the row off appendOutgoing's default 'sending' status, mirroring
