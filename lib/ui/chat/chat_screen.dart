@@ -14,6 +14,7 @@ import '../../services/voice_recorder.dart';
 import '../media/media_viewer_screen.dart' show ViewerKind, viewerKindFor;
 import 'file_card.dart';
 import 'message_bubble.dart';
+import 'view_once_bubble.dart';
 import 'voice_message_bubble.dart';
 
 /// One conversation's message list + input row.
@@ -295,18 +296,33 @@ class _ChatAppBarTitle extends ConsumerWidget {
   }
 }
 
-/// Renders one `kind:'file'` chat message: an `audio/*` file (a voice note
+/// Renders one `kind:'file'` chat message: a view-once file (F5 -- see
+/// [ViewOnceBubble]) as a [ViewOnceBubble], an `audio/*` file (a voice note
 /// -- see the P3 Task 6 brief) as a [VoiceMessageBubble], anything else as
 /// the existing [FileCard].
 ///
-/// The mime lives on the `files` row, not the `Message` itself, so this
-/// watches `fileTransferProgressProvider(fileId)` just to read `mime` and
-/// pick the right child -- [FileCard]/[VoiceMessageBubble] each watch the
-/// same (family-cached, so this isn't a second subscription) provider again
-/// for their own rendering. Before any row exists yet (e.g. the brief
-/// instant between `sendFileDm` creating the message and the transfer's
-/// first progress event landing), this falls back to [FileCard] -- the same
-/// "no row yet" placeholder it already shows for a non-audio file.
+/// The mime/`viewOnce`/`state`/`viewedAt` all live on the `files` row, not
+/// the `Message` itself, so this watches `fileTransferProgressProvider(
+/// fileId)` just to read them and pick the right child -- [FileCard]/
+/// [VoiceMessageBubble]/[ViewOnceBubble] each watch (or, for
+/// [ViewOnceBubble], are simply handed) the same (family-cached, so this
+/// isn't a second subscription) row again for their own rendering. Before
+/// any row exists yet (e.g. the brief instant between `sendFileDm` creating
+/// the message and the transfer's first progress event landing), this
+/// falls back to [FileCard] -- the same "no row yet" placeholder it already
+/// shows for a non-audio file.
+///
+/// ## View-once dispatch (F5 Task 6)
+///
+/// `row.viewOnce == true` wins over the audio/FileCard split for ANY
+/// mime -- a view-once voice note still renders as [ViewOnceBubble], never
+/// [VoiceMessageBubble] (view-once files never get a preview of any kind).
+/// But it only takes over once `row.state == 'complete'` OR
+/// `row.viewedAt != null`: while a view-once file is still
+/// offering/accepted/transferring, this falls through to the ordinary
+/// [FileCard]/[VoiceMessageBubble] progress rendering (which never shows a
+/// thumbnail for an incomplete file anyway), so in-flight progress keeps
+/// working without [ViewOnceBubble] having to duplicate it.
 class _FileMessage extends ConsumerWidget {
   const _FileMessage({required this.message, required this.isMine});
 
@@ -320,7 +336,14 @@ class _FileMessage extends ConsumerWidget {
         ? const AsyncValue<FileRow?>.data(null)
         : ref.watch(fileTransferProgressProvider(fileId));
 
-    final mime = rowAsync.value?.mime;
+    final row = rowAsync.value;
+    if (row != null &&
+        row.viewOnce &&
+        (row.state == 'complete' || row.viewedAt != null)) {
+      return ViewOnceBubble(message: message, isMine: isMine, row: row);
+    }
+
+    final mime = row?.mime;
     if (mime != null && mime.startsWith('audio/')) {
       return VoiceMessageBubble(message: message, isMine: isMine);
     }
