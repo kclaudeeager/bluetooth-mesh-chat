@@ -448,8 +448,10 @@ void main() {
   });
 
   group('viewOnceOrphanCandidates', () {
-    test('finds complete viewOnce rows with no localPath and no viewedAt',
-        () async {
+    test(
+        'finds viewOnce rows with no localPath and no viewedAt in ANY state '
+        '(incl. transferring: bytes can land on disk before the complete '
+        'upsert commits -- the crash window this must catch)', () async {
       final repo = FileRepository(db);
 
       // Matches: viewOnce, complete, no localPath, never viewed --
@@ -459,8 +461,12 @@ void main() {
       await repo.upsert(progressOf(
           id: orphan, state: TransferState.complete, viewOnce: true));
 
-      // Not complete yet.
+      // ALSO matches now: bytes saved to disk by onFileReceived but the
+      // concurrent complete upsert hadn't committed when the app was killed,
+      // leaving the row at 'transferring' with plaintext on disk. Dropping
+      // the state=='complete' filter is what closes this leak.
       final inProgress = fileId(41);
+      final inProgressHex = FileRepository.hexOf(inProgress);
       await repo.upsert(progressOf(
           id: inProgress,
           state: TransferState.transferring,
@@ -471,14 +477,14 @@ void main() {
       await repo.upsert(progressOf(
           id: notViewOnce, state: TransferState.complete, viewOnce: false));
 
-      // Complete + viewOnce but already has a localPath.
+      // viewOnce but already has a localPath (by-design "awaiting view").
       final hasPath = fileId(43);
       final hasPathHex = FileRepository.hexOf(hasPath);
       await repo.upsert(progressOf(
           id: hasPath, state: TransferState.complete, viewOnce: true));
       await repo.setLocalPath(hasPathHex, '/tmp/has-path.jpg');
 
-      // Complete + viewOnce, no localPath, but already viewed.
+      // viewOnce, no localPath, but already viewed.
       final alreadyViewed = fileId(44);
       final alreadyViewedHex = FileRepository.hexOf(alreadyViewed);
       await repo.upsert(progressOf(
@@ -486,7 +492,10 @@ void main() {
       await repo.markViewed(alreadyViewedHex, 1000);
 
       final rows = await repo.viewOnceOrphanCandidates();
-      expect(rows.map((r) => r.id), [orphanHex]);
+      expect(
+        rows.map((r) => r.id).toSet(),
+        {orphanHex, inProgressHex},
+      );
     });
   });
 }

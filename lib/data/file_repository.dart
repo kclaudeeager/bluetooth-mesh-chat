@@ -293,15 +293,26 @@ class FileRepository {
         .get();
   }
 
-  /// View-once rows whose transfer finished (`state == 'complete'`) but
-  /// whose `localPath`/`viewedAt` were never recorded -- the crash window
-  /// between a received file's bytes landing on disk and
+  /// View-once rows whose bytes may already be on disk but whose
+  /// `localPath`/`viewedAt` were never recorded -- the crash window between a
+  /// received file's bytes landing on disk (`FileStorage.save`) and
   /// `providers.dart`'s `onFileReceived` callback ever calling
   /// [setLocalPath] (or the file later being viewed).
   ///
-  /// The bytes MAY already be sitting on disk, at the path
-  /// `FileStorage.pathFor(id: row.id, name: row.name)` would deterministically
-  /// reconstruct, with nothing in the database pointing at them. [attack
+  /// Deliberately NOT restricted to `state == 'complete'`: `onFileReceived`
+  /// writes the bytes to disk from a closure fired at completion, while the
+  /// concurrent, unawaited `events`->[upsert] listener is what flips the row
+  /// to `'complete'`. A crash after the disk write but before that upsert
+  /// commits leaves the row at `'transferring'` with the plaintext already on
+  /// disk -- restricting to `'complete'` would miss exactly that orphan. Any
+  /// state with no recorded `localPath` and no `viewedAt` is a candidate; for
+  /// a row whose bytes never actually landed, the reconstructed path simply
+  /// doesn't exist and [ViewOnceJanitor.sweep]'s best-effort delete is a
+  /// harmless no-op.
+  ///
+  /// The bytes, when present, sit at the path
+  /// `FileStorage.pathFor(id: row.id, name: row.name)` deterministically
+  /// reconstructs, with nothing in the database pointing at them. [attack
   /// fix] An unrecorded view-once file must not be able to survive
   /// indefinitely just because the app crashed at exactly the wrong moment
   /// -- [ViewOnceJanitor.sweep] best-effort deletes whatever it finds at
@@ -310,7 +321,6 @@ class FileRepository {
     return (_db.select(_db.files)
           ..where((t) =>
               t.viewOnce.equals(true) &
-              t.state.equals('complete') &
               t.localPath.isNull() &
               t.viewedAt.isNull()))
         .get();
