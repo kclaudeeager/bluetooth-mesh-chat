@@ -167,11 +167,15 @@ class SettingsScreen extends ConsumerWidget {
       ),
     );
     if (confirmed != true) return;
+    if (!context.mounted) return;
 
     final dir = await ref.read(fileStorageDirectoryProvider.future);
+    if (!context.mounted) return;
     final fileRepository = await ref.read(fileRepositoryProvider.future);
+    if (!context.mounted) return;
     await FileStorage(dir).clearReceived();
     await fileRepository.clearLocalPaths();
+    if (!context.mounted) return;
     ref.invalidate(settingsStorageUsageProvider);
 
     if (!context.mounted) return;
@@ -207,8 +211,10 @@ class SettingsScreen extends ConsumerWidget {
       ),
     );
     if (confirmed != true) return;
+    if (!context.mounted) return;
 
     final messageRepository = await ref.read(messageRepositoryProvider.future);
+    if (!context.mounted) return;
     await messageRepository.deleteAllChats();
 
     if (!context.mounted) return;
@@ -242,8 +248,22 @@ class SettingsScreen extends ConsumerWidget {
       ),
     );
     if (confirmed != true) return;
+    if (!context.mounted) return;
 
     await ref.read(identityStoreProvider).reset();
+    if (!context.mounted) {
+      // reset() has already completed -- the persisted identity blob is
+      // gone and this is durable on disk -- but the screen was unmounted
+      // while we awaited it, so `ref` is disposed and calling
+      // ref.invalidate here would throw a StateError rather than silently
+      // no-op. We deliberately return without invalidating: this does not
+      // strand the app, because identityProvider/onboardedProvider are
+      // plain (non-invalidated) FutureProviders that will resolve the new,
+      // already-reset state from storage the next time anything reads
+      // them -- either a future rebuild of whatever screen watches
+      // identityProvider next, or the next app launch.
+      return;
+    }
     // A reset identity is, by definition, not onboarded yet -- invalidate
     // both so RootGate re-evaluates from a clean slate once the new
     // identity is generated, the same sequence

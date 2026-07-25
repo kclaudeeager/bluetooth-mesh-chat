@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:bluetooth_chat/app/preferences.dart';
@@ -6,6 +7,7 @@ import 'package:bluetooth_chat/services/identity_store.dart';
 import 'package:bluetooth_chat/ui/settings/settings_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../support/fake_secure_storage.dart';
@@ -15,6 +17,44 @@ import 'test_harness.dart';
 /// `test/ui/root_gate_test.dart` does, to assert a reset really replaced
 /// the blob.
 const _identityKey = 'identity.v1';
+
+/// A [FakeSecureStorage] whose [delete] calls block on a [Completer] until
+/// [releaseDelete] is called.
+///
+/// [IdentityStore.reset] is nothing but two sequential `delete` calls, so
+/// gating this one method deterministically parks `_confirmResetIdentity`'s
+/// `await ref.read(identityStoreProvider).reset()` mid-flight -- letting a
+/// test unmount `SettingsScreen` while that await is still pending, without
+/// any real `Future.delayed` sleep or timing-dependent race.
+class _GatedResetStorage extends FakeSecureStorage {
+  final Completer<void> _gate = Completer<void>();
+
+  void releaseDelete() {
+    if (!_gate.isCompleted) _gate.complete();
+  }
+
+  @override
+  Future<void> delete({
+    required String key,
+    AppleOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    AppleOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) async {
+    await _gate.future;
+    return super.delete(
+      key: key,
+      iOptions: iOptions,
+      aOptions: aOptions,
+      lOptions: lOptions,
+      webOptions: webOptions,
+      mOptions: mOptions,
+      wOptions: wOptions,
+    );
+  }
+}
 
 /// Widget tests for [SettingsScreen]: profile entry point, storage usage +
 /// clear, appearance (theme mode), privacy toggles, and the danger-zone
@@ -313,6 +353,45 @@ void main() {
 
     expect(storage.contents[_identityKey], originalBlob);
   });
+
+  testWidgets(
+    'reset identity: unmounting SettingsScreen mid-reset does not throw '
+    '(mounted guard after the reset() await skips the disposed-ref invalidate)',
+    (tester) async {
+      // _GatedResetStorage parks IdentityStore.reset()'s first delete on a
+      // Completer, so we can unmount the screen while that await is pending
+      // -- deterministically, no real sleeps.
+      final storage = _GatedResetStorage();
+      await IdentityStore(
+        storage,
+      ).loadOrCreate(defaultDisplayName: () => 'Alice');
+
+      await pumpScreen(tester, storage);
+
+      await tester.tap(find.byKey(const Key('settings-reset-identity')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Reset'));
+      // NOT pumpAndSettle: reset() is now parked on the gated delete.
+      await tester.pump();
+
+      // Unmount SettingsScreen (and its provider scope) while reset() is
+      // still awaiting -- this disposes the widget's ref, so a later
+      // ref.invalidate would throw StateError without the mounted guard.
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: SizedBox.shrink())),
+      );
+      await tester.pump();
+
+      // Let the parked reset() finish now that the screen is gone. The
+      // guard after the reset() await must return before touching ref, so
+      // NO exception escapes here.
+      storage.releaseDelete();
+      await tester.pumpAndSettle();
+
+      // The reset still completed durably (blob deleted on disk).
+      expect(storage.contents[_identityKey], isNull);
+    },
+  );
 
   testWidgets('profile tile pushes ProfileScreen', (tester) async {
     final storage = await seededStorage();
