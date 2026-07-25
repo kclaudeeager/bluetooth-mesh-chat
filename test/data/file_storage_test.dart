@@ -33,22 +33,24 @@ void main() {
   }
 
   group('FileStorage.save', () {
-    test('writes bytes verbatim and the returned path reads back identical',
-        () async {
+    test('writes bytes verbatim and the returned (relative) path resolves '
+        'back to the same bytes', () async {
       final storage = FileStorage(tempDir);
       final bytes = Uint8List.fromList(List.generate(500, (i) => i % 256));
       final path = await storage.save(receivedFile(bytes: bytes));
 
-      final readBack = await File(path).readAsBytes();
+      final readBack = await File(storage.resolve(path)).readAsBytes();
       expect(readBack, equals(bytes));
     });
 
-    test('places the file under <baseDir>/received/', () async {
+    test('returns a RELATIVE path under received/ that resolves under '
+        '<baseDir>', () async {
       final storage = FileStorage(tempDir);
       final path = await storage.save(receivedFile());
 
-      expect(path, contains('${Platform.pathSeparator}received${Platform.pathSeparator}'));
-      expect(path.startsWith(tempDir.path), isTrue);
+      expect(path, contains('received${Platform.pathSeparator}'));
+      expect(path.startsWith(tempDir.path), isFalse);
+      expect(storage.resolve(path).startsWith(tempDir.path), isTrue);
     });
 
     test('includes the fileId hex prefix and sanitized name in the path',
@@ -67,11 +69,12 @@ void main() {
       );
 
       // Must stay confined under baseDir; no directory traversal.
-      expect(path.startsWith(tempDir.path), isTrue);
-      final resolved = File(path).absolute.path;
+      final resolvedPath = storage.resolve(path);
+      expect(resolvedPath.startsWith(tempDir.path), isTrue);
+      final resolved = File(resolvedPath).absolute.path;
       expect(resolved.startsWith(tempDir.absolute.path), isTrue);
 
-      final readBack = await File(path).readAsBytes();
+      final readBack = await File(resolvedPath).readAsBytes();
       expect(readBack, equals([1, 2, 3, 4, 5]));
     });
 
@@ -97,14 +100,14 @@ void main() {
       ));
 
       expect(pathA, isNot(pathB));
-      expect(await File(pathA).readAsBytes(), equals([1]));
-      expect(await File(pathB).readAsBytes(), equals([2]));
+      expect(await File(storage.resolve(pathA)).readAsBytes(), equals([1]));
+      expect(await File(storage.resolve(pathB)).readAsBytes(), equals([2]));
     });
   });
 
   group('FileStorage.saveBytes', () {
-    test('writes bytes verbatim under <baseDir>/received/<id>_name and '
-        'reads back identical', () async {
+    test('returns a RELATIVE path under received/<id>_name that resolves '
+        'to the bytes written', () async {
       final storage = FileStorage(tempDir);
       final bytes = Uint8List.fromList(List.generate(300, (i) => i % 256));
 
@@ -114,12 +117,10 @@ void main() {
         bytes: bytes,
       );
 
-      expect(
-        path,
-        contains('${Platform.pathSeparator}received${Platform.pathSeparator}'),
-      );
+      expect(path, contains('received${Platform.pathSeparator}'));
       expect(path, contains('deadbeef_voice-123.m4a'));
-      expect(await File(path).readAsBytes(), equals(bytes));
+      expect(path.startsWith(tempDir.path), isFalse);
+      expect(await File(storage.resolve(path)).readAsBytes(), equals(bytes));
     });
 
     test('sanitizes a name containing path separators / traversal', () async {
@@ -130,10 +131,11 @@ void main() {
         bytes: Uint8List.fromList([9, 9, 9]),
       );
 
-      expect(path.startsWith(tempDir.path), isTrue);
-      final resolved = File(path).absolute.path;
+      final resolvedPath = storage.resolve(path);
+      expect(resolvedPath.startsWith(tempDir.path), isTrue);
+      final resolved = File(resolvedPath).absolute.path;
       expect(resolved.startsWith(tempDir.absolute.path), isTrue);
-      expect(await File(path).readAsBytes(), equals([9, 9, 9]));
+      expect(await File(resolvedPath).readAsBytes(), equals([9, 9, 9]));
     });
 
     test('save(ReceivedFile) delegates to saveBytes with the hex fileId',
@@ -157,7 +159,7 @@ void main() {
   });
 
   group('FileStorage.pathFor', () {
-    test('matches the actual path saveBytes writes to', () async {
+    test('matches the actual (resolved) path saveBytes writes to', () async {
       final storage = FileStorage(tempDir);
       final actual = await storage.saveBytes(
         id: 'cafef00d',
@@ -165,7 +167,10 @@ void main() {
         bytes: Uint8List.fromList([1, 2, 3]),
       );
 
-      expect(storage.pathFor(id: 'cafef00d', name: 'clip.m4a'), actual);
+      expect(
+        storage.pathFor(id: 'cafef00d', name: 'clip.m4a'),
+        storage.resolve(actual),
+      );
     });
 
     test('sanitizes name the same way saveBytes does, without touching disk',
@@ -180,7 +185,7 @@ void main() {
         bytes: Uint8List.fromList([9]),
       );
 
-      expect(predicted, actual);
+      expect(predicted, storage.resolve(actual));
     });
 
     test('does not create the received/ directory or any file', () async {
@@ -193,6 +198,53 @@ void main() {
         ).existsSync(),
         isFalse,
       );
+    });
+  });
+
+  group('FileStorage relative-storage + resolve()', () {
+    test(
+        'saveBytes stores a RELATIVE path but writes to the absolute '
+        'location', () async {
+      final dir = Directory.systemTemp.createTempSync('fs_rel');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final fs = FileStorage(dir);
+
+      final stored = await fs.saveBytes(
+          id: 'aa', name: 'p.jpg', bytes: Uint8List.fromList([1, 2, 3]));
+
+      // Stored value is relative (no absolute/base prefix) so it survives a
+      // container move.
+      expect(stored, 'received${Platform.pathSeparator}aa_p.jpg');
+      expect(stored.startsWith(dir.path), isFalse);
+      // But the bytes are really on disk at the resolved absolute path.
+      expect(File(fs.resolve(stored)).readAsBytesSync(), [1, 2, 3]);
+    });
+
+    test(
+        'resolve re-roots a LEGACY ABSOLUTE path from an old container '
+        'onto the current baseDir (recovers files broken by an iOS '
+        'update)', () {
+      final dir = Directory.systemTemp.createTempSync('fs_reroot');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final fs = FileStorage(dir);
+
+      // A path stored by a PREVIOUS install (different container UUID).
+      final sep = Platform.pathSeparator;
+      final legacy =
+          '${sep}var${sep}mobile${sep}Containers${sep}Data${sep}Application'
+          '${sep}OLD-UUID${sep}Documents${sep}received${sep}aa_p.jpg';
+
+      // Re-rooted under the CURRENT baseDir, same received/<name> tail.
+      expect(fs.resolve(legacy), '${dir.path}${sep}received${sep}aa_p.jpg');
+    });
+
+    test('resolve leaves a new relative path under the current baseDir', () {
+      final dir = Directory.systemTemp.createTempSync('fs_relresolve');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final fs = FileStorage(dir);
+      final sep = Platform.pathSeparator;
+      expect(fs.resolve('received${sep}aa_p.jpg'),
+          '${dir.path}${sep}received${sep}aa_p.jpg');
     });
   });
 

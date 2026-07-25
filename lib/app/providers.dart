@@ -740,6 +740,32 @@ final fileRepositoryProvider = FutureProvider<FileRepository>(
   retry: _noRetry,
 );
 
+/// Convenience projection of [chatSystemProvider] for UI code that needs to
+/// resolve a STORED `localPath` (the relative form [FileStorage.save]/
+/// [FileStorage.saveBytes] return, see that class's doc) into an absolute,
+/// currently-valid path before touching disk -- e.g. `Image.file`, `XFile`
+/// (share), `MediaViewerScreen`'s `path`, or a voice note's playback path.
+/// Mirrors [fileRepositoryProvider]'s pattern exactly: a thin projection,
+/// not a second [FileStorage] instance, so every read site resolves through
+/// the SAME [FileStorage] (and therefore the same `baseDir`)
+/// [chatSystemProvider] constructed.
+///
+/// UI call sites read `ref.watch(fileStorageProvider)` and get a
+/// `FileStorage?` SYNCHRONOUSLY -- deliberately a plain [Provider] over
+/// [chatSystemProvider]'s current value (not a `FutureProvider`): a file with
+/// a non-null `localPath` implies [chatSystemProvider] has already finished
+/// composing (nothing can persist a `localPath` before that), so in practice
+/// this is non-null by the time any read site needs it. `null` (chat system
+/// not up yet) is handled by the call site falling back to the same
+/// loading/placeholder affordance it already shows for a not-yet-resolved
+/// row. Synchronous (rather than async) so a read site renders its resolved
+/// file on the FIRST frame instead of flashing the placeholder for a frame
+/// while a future settles -- which also keeps widget tests simple (override
+/// with `overrideWithValue(FileStorage(tmp))`, no extra pump).
+final fileStorageProvider = Provider<FileStorage?>(
+  (ref) => ref.watch(chatSystemProvider).value?.fileStorage,
+);
+
 /// A [ViewOnceJanitor] built from the same [FileRepository]/[FileStorage]
 /// instances [chatSystemProvider] wires up (mirrors [fileRepositoryProvider]
 /// -- a thin projection, not a second composition). The composition root

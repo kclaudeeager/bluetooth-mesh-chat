@@ -46,6 +46,12 @@ class VoiceMessageBubble extends ConsumerWidget {
     final rowAsync = fileId == null
         ? const AsyncValue<FileRow?>.data(null)
         : ref.watch(fileTransferProgressProvider(fileId));
+    // The stored `localPath` (if any) is a RELATIVE path (or a legacy
+    // absolute one) -- must resolve it through the CURRENT FileStorage
+    // before handing it to the player. `null` here just means
+    // chatSystemProvider hasn't finished composing yet (transient) -- see
+    // fileStorageProvider's doc.
+    final fs = ref.watch(fileStorageProvider);
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
@@ -71,7 +77,7 @@ class VoiceMessageBubble extends ConsumerWidget {
                 loading: () => _receiving(textColor),
                 error: (_, _) => _receiving(textColor),
                 data: (row) {
-                  if (row == null || row.localPath == null) {
+                  if (row == null || row.localPath == null || fs == null) {
                     return _receiving(textColor);
                   }
                   if (isMine && (row.state == 'failed' || row.state == 'cancelled')) {
@@ -108,7 +114,7 @@ class VoiceMessageBubble extends ConsumerWidget {
                     );
                   }
                   return _Player(
-                    path: row.localPath!,
+                    path: fs.resolve(row.localPath!),
                     messageId: message.id,
                     textColor: textColor,
                     fileId: row.id,

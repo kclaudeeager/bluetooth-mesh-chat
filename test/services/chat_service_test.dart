@@ -689,7 +689,8 @@ void main() {
       final aFileRow = await a.fileRepository.byId(rows.single.fileId!);
       expect(aFileRow, isNotNull);
       expect(aFileRow!.localPath, isNotNull);
-      final onDisk = await File(aFileRow.localPath!).readAsBytes();
+      final onDisk = await File(a.fileStorage.resolve(aFileRow.localPath!))
+          .readAsBytes();
       expect(onDisk, equals(bytes));
     });
 

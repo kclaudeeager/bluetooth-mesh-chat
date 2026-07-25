@@ -40,10 +40,17 @@ class ViewOnceJanitor {
   /// from the row itself -- tolerating a file that is already missing, then
   /// clears the row's `localPath` via [FileRepository.clearLocalPath].
   /// Safe to call more than once for the same [id] (idempotent).
+  ///
+  /// [localPath]/the row's `localPath` is the STORED form (relative, or a
+  /// legacy-absolute path from a previous install -- see
+  /// [FileStorage.resolve]'s doc); this resolves it onto the CURRENT
+  /// [_storage] baseDir before touching disk, so a legacy-absolute path
+  /// still deletes the right (recovered) file instead of silently
+  /// no-opping against a stale container prefix.
   Future<void> consume(String id, {String? localPath}) async {
-    final path = localPath ?? (await _repo.byId(id))?.localPath;
-    if (path != null) {
-      await _deleteBestEffort(path);
+    final stored = localPath ?? (await _repo.byId(id))?.localPath;
+    if (stored != null) {
+      await _deleteBestEffort(_storage.resolve(stored));
     }
     await _repo.clearLocalPath(id);
   }

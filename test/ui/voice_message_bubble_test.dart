@@ -1,6 +1,9 @@
+import 'dart:io';
+
 import 'package:bluetooth_chat/app/providers.dart';
 import 'package:bluetooth_chat/data/app_database.dart' hide Contact;
 import 'package:bluetooth_chat/data/file_repository.dart';
+import 'package:bluetooth_chat/data/file_storage.dart';
 import 'package:bluetooth_chat/ui/chat/voice_message_bubble.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
@@ -18,6 +21,22 @@ import '../support/fake_voice_player.dart';
 void main() {
   const messageId = 'vmsg-1';
   const fileId = 'voicefeed';
+
+  // Backs `fileStorageProvider`: VoiceMessageBubble now resolves the stored
+  // `localPath` through the current FileStorage before handing it to the
+  // player (see fileStorageProvider's doc). A fixed temp baseDir makes
+  // `storage.resolve(...)` deterministic so assertions can reference it.
+  late Directory tempDir;
+  late FileStorage storage;
+
+  setUp(() {
+    tempDir = Directory.systemTemp.createTempSync('voice_bubble_test_');
+    storage = FileStorage(tempDir);
+  });
+
+  tearDown(() {
+    if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+  });
 
   Message message() => Message(
         id: messageId,
@@ -44,6 +63,7 @@ void main() {
             fileId,
           ).overrideWith((ref) => Stream.value(row)),
           voicePlayerProvider.overrideWithValue(player),
+          fileStorageProvider.overrideWithValue(storage),
           ...extraOverrides,
         ],
         child: MaterialApp(
@@ -101,7 +121,13 @@ void main() {
     await tester.pump();
 
     expect(player.playCallCount, 1);
-    expect(player.lastPlayedPath, '/tmp/received/voice-123.m4a');
+    // The bubble resolves the stored localPath through the current
+    // FileStorage before playing -- so the player receives the RESOLVED
+    // absolute path, not the raw stored form.
+    expect(
+      player.lastPlayedPath,
+      storage.resolve('/tmp/received/voice-123.m4a'),
+    );
   });
 
   testWidgets(
@@ -222,12 +248,15 @@ void main() {
       row: audioRow(localPath: '/tmp/v.m4a', durationMs: null),
       player: player,
       extraOverrides: [
+        // The bubble probes with the RESOLVED path (see _Player: it resolves
+        // localPath through FileStorage first), so the family key here must
+        // be the resolved form, not the raw stored '/tmp/v.m4a'.
         voiceDurationProbeProvider(
-          (fileId: fileId, path: '/tmp/v.m4a'),
+          (fileId: fileId, path: storage.resolve('/tmp/v.m4a')),
         ).overrideWith((ref) async {
           // Mirror the real provider body against the fake player, minus
           // the DB: record what would be persisted.
-          final d = await player.probeDuration('/tmp/v.m4a');
+          final d = await player.probeDuration(storage.resolve('/tmp/v.m4a'));
           persistedFileId = fileId;
           persistedMs = d!.inMilliseconds;
           return persistedMs;
