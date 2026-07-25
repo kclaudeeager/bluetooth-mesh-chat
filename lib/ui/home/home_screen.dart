@@ -12,6 +12,7 @@ import '../../data/app_database.dart' hide Contact;
 import '../chat/chat_screen.dart';
 import '../contacts/contact_detail_screen.dart';
 import '../diagnostics/ble_diagnostics_screen.dart';
+import '../settings/settings_screen.dart';
 import '../share/share_screen.dart';
 import '../widgets/delivery_tick.dart';
 
@@ -36,6 +37,14 @@ class HomeScreen extends StatelessWidget {
         appBar: AppBar(
           title: Text(displayName),
           actions: [
+            IconButton(
+              key: const Key('home-settings-button'),
+              icon: const Icon(Icons.settings_outlined),
+              tooltip: 'Settings',
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const SettingsScreen()),
+              ),
+            ),
             IconButton(
               key: const Key('home-webshare-button'),
               icon: const Icon(Icons.wifi_tethering),

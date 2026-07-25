@@ -39,9 +39,18 @@ import '../support/fake_secure_storage.dart';
 ///   `sharedPreferencesProvider`'s throw-by-default. This is the one piece
 ///   that requires an actual async instance rather than a plain value, so
 ///   `testOverrides()` itself is `Future`-returning; callers `await` it.
+/// - [fileStorageDir], when given, backs [fileStorageDirectoryProvider]
+///   instead of the default throwaway temp directory -- pass one to
+///   pre-seed files under `received/` and inspect them after the widget
+///   acts (see `test/ui/settings_screen_test.dart`). Riverpod 3 forbids
+///   overriding the same provider twice in one container, so callers must
+///   NOT append their own `fileStorageDirectoryProvider` override; this
+///   parameter is the one supported way in. The caller owns the
+///   directory's lifecycle (creation and deletion).
 Future<List<Override>> testOverrides({
   FakeSecureStorage? storage,
   FakeBlePermissions? blePermissions,
+  Directory? fileStorageDir,
 }) async {
   SharedPreferences.setMockInitialValues({});
   final prefs = await SharedPreferences.getInstance();
@@ -57,6 +66,7 @@ Future<List<Override>> testOverrides({
       return db;
     }),
     fileStorageDirectoryProvider.overrideWith((ref) async {
+      if (fileStorageDir != null) return fileStorageDir;
       final dir = Directory.systemTemp.createTempSync('bchat_test_files');
       ref.onDispose(() {
         if (dir.existsSync()) dir.deleteSync(recursive: true);

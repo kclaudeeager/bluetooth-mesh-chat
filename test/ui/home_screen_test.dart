@@ -340,6 +340,33 @@ void main() {
   );
 
   testWidgets(
+    'gear icon on Home opens Settings',
+    (tester) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...await testOverrides(),
+            conversationsProvider.overrideWith(
+              (ref) => Stream.value(const <Conversation>[]),
+            ),
+          ],
+          child: MaterialApp(home: HomeScreen(displayName: 'Alice')),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('home-settings-button')), findsOneWidget);
+      expect(find.byKey(const Key('settings-screen')), findsNothing);
+
+      await tester.tap(find.byKey(const Key('home-settings-button')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('settings-screen')), findsOneWidget);
+      expect(find.byKey(const Key('home-screen')), findsNothing);
+    },
+  );
+
+  testWidgets(
     'Tapping the Nearby broadcast tile opens the Nearby channel ChatScreen',
     (tester) async {
       await tester.pumpWidget(
