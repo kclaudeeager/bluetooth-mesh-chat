@@ -253,6 +253,9 @@ void main() {
 
     expect(receivedBytesOnDisk(), 0);
     expect(find.text('Received files cleared'), findsOneWidget);
+    // The usage subtitle must re-render to zero (no stale figure) — the
+    // clear handler invalidates settingsStorageUsageProvider.
+    expect(find.text('0.0 MB used by received files'), findsOneWidget);
   });
 
   testWidgets('clear files: cancel leaves files untouched', (tester) async {

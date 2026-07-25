@@ -51,6 +51,13 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     final messenger = ScaffoldMessenger.of(context);
     await ref.read(identityStoreProvider).setDisplayName(trimmed);
     if (!mounted) return;
+    // Deliberate, non-obvious cost: chatSystemProvider awaits
+    // identityProvider.future, so invalidating it here re-composes the whole
+    // chat system — the mesh router/transport/service are disposed (dropping
+    // active BLE links and aborting any in-flight transfer) and rebuilt. That
+    // rebuild is also what re-announces the new display name. This is the
+    // accepted trade-off: the router captures an immutable Identity at
+    // construction, so a rename can only propagate by rebuilding it.
     ref.invalidate(identityProvider);
     messenger.showSnackBar(const SnackBar(content: Text('Name updated')));
   }

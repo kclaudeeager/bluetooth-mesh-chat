@@ -119,7 +119,10 @@ class SettingsScreen extends ConsumerWidget {
           _SectionHeader('Danger zone', color: colorScheme.error),
           ListTile(
             key: const Key('settings-delete-chats'),
-            leading: Icon(Icons.delete_forever_outlined, color: colorScheme.error),
+            leading: Icon(
+              Icons.delete_forever_outlined,
+              color: colorScheme.error,
+            ),
             title: Text(
               'Delete all chats',
               style: TextStyle(color: colorScheme.error),
@@ -128,7 +131,10 @@ class SettingsScreen extends ConsumerWidget {
           ),
           ListTile(
             key: const Key('settings-reset-identity'),
-            leading: Icon(Icons.warning_amber_outlined, color: colorScheme.error),
+            leading: Icon(
+              Icons.warning_amber_outlined,
+              color: colorScheme.error,
+            ),
             title: Text(
               'Reset identity',
               style: TextStyle(color: colorScheme.error),
@@ -256,12 +262,15 @@ class SettingsScreen extends ConsumerWidget {
       // gone and this is durable on disk -- but the screen was unmounted
       // while we awaited it, so `ref` is disposed and calling
       // ref.invalidate here would throw a StateError rather than silently
-      // no-op. We deliberately return without invalidating: this does not
-      // strand the app, because identityProvider/onboardedProvider are
-      // plain (non-invalidated) FutureProviders that will resolve the new,
-      // already-reset state from storage the next time anything reads
-      // them -- either a future rebuild of whatever screen watches
-      // identityProvider next, or the next app launch.
+      // no-op. We deliberately return without invalidating. This does not
+      // strand the app: the reset is durable on disk, so the next app launch
+      // reads the clean (reset) state. Note identityProvider/onboardedProvider
+      // are non-autoDispose FutureProviders — without this invalidate they
+      // keep serving the CACHED pre-reset identity for the rest of THIS
+      // session, so the guaranteed recovery point is the next launch, not a
+      // spontaneous mid-session re-resolve. Acceptable: this branch is only
+      // reached if Settings is unmounted during the sub-millisecond reset()
+      // await.
       return;
     }
     // A reset identity is, by definition, not onboarded yet -- invalidate
