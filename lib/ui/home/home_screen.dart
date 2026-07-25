@@ -9,6 +9,7 @@ import '../../app/providers.dart';
 import '../../core/identity/device_id.dart';
 import '../../core/mesh/contact_store.dart' show Contact, ContactStore;
 import '../../data/app_database.dart' hide Contact;
+import '../../services/chat_service.dart' show PeerActivity;
 import '../chat/chat_screen.dart';
 import '../contacts/contact_detail_screen.dart';
 import '../diagnostics/ble_diagnostics_screen.dart';
@@ -269,6 +270,21 @@ class _ConversationTile extends ConsumerWidget {
     final myIdAsync = ref.watch(myDeviceIdProvider);
     final title = _title;
 
+    // Presence/activity (F4 Task 5) only makes sense for a DM row -- the
+    // Nearby broadcast channel has no single peer to report on. Watched
+    // conditionally (this tile's `conversation.kind` is fixed for its
+    // whole lifetime, so which providers get watched here never changes
+    // build-to-build for a given tile).
+    final contactId = conversation.contactId;
+    final isDm = conversation.kind == 'dm' && contactId != null;
+    final activity = isDm
+        ? ref.watch(peerActivityProvider(contactId)).value ??
+              PeerActivity.stopped
+        : PeerActivity.stopped;
+    final isOnline = isDm &&
+        (ref.watch(onlineContactsProvider).value?.contains(contactId) ??
+            false);
+
     return messagesAsync.when(
       loading: () => ListTile(title: Text(title)),
       error: (error, stackTrace) => ListTile(
@@ -281,14 +297,36 @@ class _ConversationTile extends ConsumerWidget {
         final lastIsMine =
             last != null && myId != null && last.senderId == myId.hex;
 
+        final showActivity = isDm && activity != PeerActivity.stopped;
+
         return ListTile(
           key: Key('conversation-tile-${conversation.id}'),
+          leading: isOnline
+              ? Container(
+                  key: Key('chats-online-dot-$contactId'),
+                  width: 8,
+                  height: 8,
+                  decoration: const BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: Colors.green,
+                  ),
+                )
+              : null,
           title: Text(title),
-          subtitle: Text(
-            last?.body ?? 'No messages yet',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
+          subtitle: showActivity
+              ? Text(
+                  activity == PeerActivity.recording
+                      ? 'recording voice…'
+                      : 'typing…',
+                  key: Key('chats-activity-$contactId'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                )
+              : Text(
+                  last?.body ?? 'No messages yet',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
           trailing: last == null
               ? null
               : Column(

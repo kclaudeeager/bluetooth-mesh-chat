@@ -20,6 +20,7 @@ import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:riverpod/misc.dart' show Override;
 
 import '../support/fake_voice_player.dart';
 import '../support/fake_voice_recorder.dart';
@@ -863,6 +864,361 @@ void main() {
       await tester.pump();
 
       expect(fakeRecorder.cancelCallCount, 1);
+    });
+  });
+
+  group('F4 Task 5: chat app bar status, composer/recorder typing signals', () {
+    Future<void> pumpChat(
+      WidgetTester tester, {
+      required List<Override> extraOverrides,
+    }) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...await testOverrides(),
+            conversationMessagesProvider(
+              conversationId,
+            ).overrideWith((ref) => Stream.value(const <Message>[])),
+            myDeviceIdProvider.overrideWith((ref) async => myId),
+            ...extraOverrides,
+          ],
+          child: MaterialApp(
+            home: ChatScreen(
+              conversationId: conversationId,
+              title: 'Bob',
+              peerId: peerId,
+            ),
+          ),
+        ),
+      );
+    }
+
+    group('app bar subtitle (chat-peer-status)', () {
+      testWidgets('recording beats typing/online', (tester) async {
+        await pumpChat(
+          tester,
+          extraOverrides: [
+            onlineContactsProvider.overrideWith(
+              (ref) => Stream.value({peerId.hex}),
+            ),
+            peerActivityProvider(
+              peerId.hex,
+            ).overrideWith((ref) => Stream.value(PeerActivity.recording)),
+          ],
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('chat-peer-status')), findsOneWidget);
+        expect(find.text('recording voice…'), findsOneWidget);
+      });
+
+      testWidgets('typing beats online', (tester) async {
+        await pumpChat(
+          tester,
+          extraOverrides: [
+            onlineContactsProvider.overrideWith(
+              (ref) => Stream.value({peerId.hex}),
+            ),
+            peerActivityProvider(
+              peerId.hex,
+            ).overrideWith((ref) => Stream.value(PeerActivity.typing)),
+          ],
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('typing…'), findsOneWidget);
+        expect(find.text('online'), findsNothing);
+      });
+
+      testWidgets('online shown when stopped and peer hex is in the online '
+          'set', (tester) async {
+        await pumpChat(
+          tester,
+          extraOverrides: [
+            onlineContactsProvider.overrideWith(
+              (ref) => Stream.value({peerId.hex}),
+            ),
+            peerActivityProvider(
+              peerId.hex,
+            ).overrideWith((ref) => Stream.value(PeerActivity.stopped)),
+          ],
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('online'), findsOneWidget);
+      });
+
+      testWidgets('nothing shown (no chat-peer-status text) when stopped '
+          'and offline', (tester) async {
+        await pumpChat(
+          tester,
+          extraOverrides: [
+            onlineContactsProvider.overrideWith(
+              (ref) => Stream.value(const <String>{}),
+            ),
+            peerActivityProvider(
+              peerId.hex,
+            ).overrideWith((ref) => Stream.value(PeerActivity.stopped)),
+          ],
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('chat-peer-status')), findsNothing);
+      });
+
+      testWidgets('Nearby channel (no peerId) never shows a status subtitle',
+          (tester) async {
+        const nearbyId = MessageRepository.nearbyConversationId;
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              ...await testOverrides(),
+              conversationMessagesProvider(
+                nearbyId,
+              ).overrideWith((ref) => Stream.value(const <Message>[])),
+              myDeviceIdProvider.overrideWith((ref) async => myId),
+            ],
+            child: const MaterialApp(
+              home: ChatScreen(conversationId: nearbyId, title: 'Nearby'),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('chat-peer-status')), findsNothing);
+      });
+    });
+
+    group('composer typing signal', () {
+      testWidgets('typing non-empty text sends exactly one typing signal',
+          (tester) async {
+        final calls = <(DeviceId, PeerActivity)>[];
+        await pumpChat(
+          tester,
+          extraOverrides: [
+            sendTypingSignalProvider.overrideWithValue((to, activity) async {
+              calls.add((to, activity));
+            }),
+          ],
+        );
+        await tester.pumpAndSettle();
+
+        await tester.enterText(
+          find.byKey(const Key('chat-input-field')),
+          'hello',
+        );
+        await tester.pump();
+
+        expect(calls, [(peerId, PeerActivity.typing)]);
+
+        await settleDriftWatchTeardown(tester);
+      });
+
+      testWidgets('clearing the field sends stopped', (tester) async {
+        final calls = <(DeviceId, PeerActivity)>[];
+        await pumpChat(
+          tester,
+          extraOverrides: [
+            sendTypingSignalProvider.overrideWithValue((to, activity) async {
+              calls.add((to, activity));
+            }),
+          ],
+        );
+        await tester.pumpAndSettle();
+
+        await tester.enterText(
+          find.byKey(const Key('chat-input-field')),
+          'hi',
+        );
+        await tester.pump();
+        await tester.enterText(find.byKey(const Key('chat-input-field')), '');
+        await tester.pump();
+
+        expect(calls, [
+          (peerId, PeerActivity.typing),
+          (peerId, PeerActivity.stopped),
+        ]);
+
+        await settleDriftWatchTeardown(tester);
+      });
+
+      testWidgets('4s of no further typing auto-sends stopped', (
+        tester,
+      ) async {
+        final calls = <(DeviceId, PeerActivity)>[];
+        await pumpChat(
+          tester,
+          extraOverrides: [
+            sendTypingSignalProvider.overrideWithValue((to, activity) async {
+              calls.add((to, activity));
+            }),
+          ],
+        );
+        await tester.pumpAndSettle();
+
+        await tester.enterText(
+          find.byKey(const Key('chat-input-field')),
+          'hi',
+        );
+        await tester.pump();
+        expect(calls, [(peerId, PeerActivity.typing)]);
+
+        await tester.pump(const Duration(seconds: 4));
+
+        expect(calls, [
+          (peerId, PeerActivity.typing),
+          (peerId, PeerActivity.stopped),
+        ]);
+
+        await settleDriftWatchTeardown(tester);
+      });
+
+      testWidgets('sending a message sends stopped', (tester) async {
+        final calls = <(DeviceId, PeerActivity)>[];
+        final spy = await _buildSpy();
+        await pumpChat(
+          tester,
+          extraOverrides: [
+            sendTypingSignalProvider.overrideWithValue((to, activity) async {
+              calls.add((to, activity));
+            }),
+            chatServiceProvider.overrideWith((ref) async => spy),
+          ],
+        );
+        await tester.pumpAndSettle();
+
+        await tester.enterText(
+          find.byKey(const Key('chat-input-field')),
+          'hello there',
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('chat-send-button')));
+        await tester.pumpAndSettle();
+
+        expect(calls, [
+          (peerId, PeerActivity.typing),
+          (peerId, PeerActivity.stopped),
+        ]);
+
+        await settleDriftWatchTeardown(tester);
+      });
+
+      testWidgets(
+          'disposing mid-typing cancels the idle timer without sending '
+          'anything from dispose itself (expiry covers abandonment)',
+          (tester) async {
+        final calls = <(DeviceId, PeerActivity)>[];
+        await pumpChat(
+          tester,
+          extraOverrides: [
+            sendTypingSignalProvider.overrideWithValue((to, activity) async {
+              calls.add((to, activity));
+            }),
+          ],
+        );
+        await tester.pumpAndSettle();
+
+        await tester.enterText(
+          find.byKey(const Key('chat-input-field')),
+          'hi',
+        );
+        await tester.pump();
+        expect(calls, [(peerId, PeerActivity.typing)]);
+
+        // Unmount before the 4s idle timer would have fired.
+        await tester.pumpWidget(const SizedBox());
+
+        // No extra send from dispose -- only the original typing call.
+        expect(calls, [(peerId, PeerActivity.typing)]);
+      });
+    });
+
+    group('recorder activity signal', () {
+      testWidgets('starting a recording sends recording', (tester) async {
+        final calls = <(DeviceId, PeerActivity)>[];
+        final fakeRecorder = FakeVoiceRecorder();
+        await pumpChat(
+          tester,
+          extraOverrides: [
+            sendTypingSignalProvider.overrideWithValue((to, activity) async {
+              calls.add((to, activity));
+            }),
+            voiceRecorderProvider.overrideWithValue(fakeRecorder),
+          ],
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('chat-mic-button')));
+        await tester.pump();
+        await tester.pump();
+
+        expect(calls, [(peerId, PeerActivity.recording)]);
+
+        await tester.tap(find.byKey(const Key('chat-recording-cancel-button')));
+        await tester.pump();
+        await tester.pump();
+
+        await settleDriftWatchTeardown(tester);
+      });
+
+      testWidgets('stopping to preview sends stopped', (tester) async {
+        final calls = <(DeviceId, PeerActivity)>[];
+        final fakeRecorder = FakeVoiceRecorder();
+        await pumpChat(
+          tester,
+          extraOverrides: [
+            sendTypingSignalProvider.overrideWithValue((to, activity) async {
+              calls.add((to, activity));
+            }),
+            voiceRecorderProvider.overrideWithValue(fakeRecorder),
+            voicePlayerProvider.overrideWithValue(FakeVoicePlayer()),
+          ],
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('chat-mic-button')));
+        await tester.pump();
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('chat-recording-stop-button')));
+        await tester.pump();
+
+        expect(calls, [
+          (peerId, PeerActivity.recording),
+          (peerId, PeerActivity.stopped),
+        ]);
+
+        await settleDriftWatchTeardown(tester);
+      });
+
+      testWidgets('canceling a recording sends stopped', (tester) async {
+        final calls = <(DeviceId, PeerActivity)>[];
+        final fakeRecorder = FakeVoiceRecorder();
+        await pumpChat(
+          tester,
+          extraOverrides: [
+            sendTypingSignalProvider.overrideWithValue((to, activity) async {
+              calls.add((to, activity));
+            }),
+            voiceRecorderProvider.overrideWithValue(fakeRecorder),
+          ],
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('chat-mic-button')));
+        await tester.pump();
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('chat-recording-cancel-button')));
+        await tester.pump();
+        await tester.pump();
+
+        expect(calls, [
+          (peerId, PeerActivity.recording),
+          (peerId, PeerActivity.stopped),
+        ]);
+
+        await settleDriftWatchTeardown(tester);
+      });
     });
   });
 }

@@ -8,6 +8,7 @@ import 'package:image_picker/image_picker.dart';
 import '../../app/providers.dart';
 import '../../core/identity/device_id.dart';
 import '../../data/app_database.dart' hide Contact;
+import '../../services/chat_service.dart' show PeerActivity;
 import '../../services/voice_recorder.dart';
 import 'file_card.dart';
 import 'message_bubble.dart';
@@ -185,9 +186,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       },
     );
 
+    final peerId = widget.peerId;
+
     return Scaffold(
       key: const Key('chat-screen'),
-      appBar: AppBar(title: Text(widget.title)),
+      appBar: AppBar(
+        title: peerId == null
+            ? Text(widget.title)
+            : _ChatAppBarTitle(title: widget.title, peerHex: peerId.hex),
+      ),
       body: Column(
         children: [
           Expanded(
@@ -230,6 +237,52 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// DM app bar title (F4 Task 5): the conversation [title] plus a live
+/// presence/activity subtitle keyed `chat-peer-status` -- `'recording
+/// voice…'` beats `'typing…'` beats `'online'` (in that priority order,
+/// matching how urgent/specific the signal is), and nothing at all
+/// ([SizedBox.shrink]) once the peer is neither active nor known online.
+/// Only ever constructed for a DM ([ChatScreen] passes `peerId!.hex`) --
+/// the Nearby broadcast channel has no single peer to show a status for.
+class _ChatAppBarTitle extends ConsumerWidget {
+  const _ChatAppBarTitle({required this.title, required this.peerHex});
+
+  final String title;
+  final String peerHex;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final activity =
+        ref.watch(peerActivityProvider(peerHex)).value ?? PeerActivity.stopped;
+    final online =
+        ref.watch(onlineContactsProvider).value?.contains(peerHex) ?? false;
+
+    String? status;
+    if (activity == PeerActivity.recording) {
+      status = 'recording voice…';
+    } else if (activity == PeerActivity.typing) {
+      status = 'typing…';
+    } else if (online) {
+      status = 'online';
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(title),
+        status == null
+            ? const SizedBox.shrink()
+            : Text(
+                status,
+                key: const Key('chat-peer-status'),
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+      ],
     );
   }
 }
@@ -305,6 +358,16 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
   Duration _elapsed = Duration.zero;
   Timer? _timer;
 
+  /// Idle-stop timer for the composer's typing signal (F4 Task 5): armed/
+  /// reset on every non-empty [_onComposerChanged], and fires `stopped`
+  /// after 4s of no further keystrokes. Cancelled (never fired) in
+  /// [dispose] -- deliberately NOT sent from dispose itself, an attack
+  /// finding: a widget torn down mid-typing must rely on
+  /// `peerActivityProvider`'s own server-side auto-expiry to clear a stale
+  /// "typing…" for the peer, rather than this widget racing a `ref` use
+  /// against its own unmount.
+  Timer? _typingIdleTimer;
+
   /// `true` once [dispose] has run. Checked (instead of relying solely on
   /// `mounted`) across the awaits in [_startRecording] so a widget disposed
   /// while `hasPermission()`/`start()` are in flight reliably tears down
@@ -337,6 +400,7 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
   @override
   void dispose() {
     _timer?.cancel();
+    _typingIdleTimer?.cancel();
     _disposed = true;
     final recorder = _activeRecorder;
     if (_recording && recorder != null) {
@@ -347,6 +411,52 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
       unawaited(_activeRecorderForCleanup!.deleteFile(pending.path));
     }
     super.dispose();
+  }
+
+  /// Drives the composer's live typing signal (F4 Task 5): DM-only (there
+  /// is no single peer to signal on the Nearby broadcast channel), sends
+  /// `typing` on every keystroke that leaves the field non-empty and
+  /// (re)arms a 4s idle timer that sends `stopped` if nothing further is
+  /// typed; sends `stopped` immediately when the user clears the field by
+  /// hand. [TextField.onChanged] only fires for user-initiated edits, not
+  /// for the controller being cleared programmatically after a send -- see
+  /// [_handleSend] for that case.
+  void _onComposerChanged(String text) {
+    final peerId = widget.peerId;
+    if (peerId == null) return;
+
+    final send = ref.read(sendTypingSignalProvider);
+    _typingIdleTimer?.cancel();
+    _typingIdleTimer = null;
+
+    if (text.isEmpty) {
+      unawaited(send(peerId, PeerActivity.stopped));
+      return;
+    }
+
+    unawaited(send(peerId, PeerActivity.typing));
+    _typingIdleTimer = Timer(const Duration(seconds: 4), () {
+      if (!mounted) return;
+      unawaited(ref.read(sendTypingSignalProvider)(peerId, PeerActivity.stopped));
+    });
+  }
+
+  /// Wraps [widget.onSend] (see [_ChatScreenState._send]) with the
+  /// composer's own `stopped` signal (F4 Task 5): a send always ends
+  /// whatever typing was in flight, and `_ChatScreenState._send` clearing
+  /// the controller programmatically does NOT itself trigger
+  /// [_onComposerChanged] ([TextField.onChanged] only fires for
+  /// user-initiated edits), so this is the one place that case is covered.
+  /// Cancels any pending idle timer first so it can't fire a redundant
+  /// `stopped` afterwards.
+  void _handleSend() {
+    final peerId = widget.peerId;
+    if (peerId != null) {
+      _typingIdleTimer?.cancel();
+      _typingIdleTimer = null;
+      unawaited(ref.read(sendTypingSignalProvider)(peerId, PeerActivity.stopped));
+    }
+    widget.onSend();
   }
 
   Future<void> _startRecording() async {
@@ -378,6 +488,7 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
       return;
     }
     _activeRecorder = recorder;
+    unawaited(ref.read(sendTypingSignalProvider)(peerId, PeerActivity.recording));
     setState(() {
       _recording = true;
       _elapsed = Duration.zero;
@@ -389,6 +500,10 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
   }
 
   Future<void> _stopToPreview() async {
+    final peerId = widget.peerId;
+    if (peerId != null) {
+      unawaited(ref.read(sendTypingSignalProvider)(peerId, PeerActivity.stopped));
+    }
     _timer?.cancel();
     _timer = null;
 
@@ -456,6 +571,10 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
   }
 
   Future<void> _cancelRecording() async {
+    final peerId = widget.peerId;
+    if (peerId != null) {
+      unawaited(ref.read(sendTypingSignalProvider)(peerId, PeerActivity.stopped));
+    }
     _timer?.cancel();
     _timer = null;
     final recorder = ref.read(voiceRecorderProvider);
@@ -588,7 +707,8 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
                 key: const Key('chat-input-field'),
                 controller: widget.controller,
                 textInputAction: TextInputAction.send,
-                onSubmitted: (_) => widget.onSend(),
+                onChanged: _onComposerChanged,
+                onSubmitted: (_) => _handleSend(),
                 decoration: const InputDecoration(
                   hintText: 'Message',
                   isDense: true,
@@ -605,7 +725,7 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
             const SizedBox(width: 8),
             IconButton(
               key: const Key('chat-send-button'),
-              onPressed: widget.sending ? null : widget.onSend,
+              onPressed: widget.sending ? null : _handleSend,
               icon: widget.sending
                   ? const SizedBox(
                       width: 20,

@@ -6,10 +6,17 @@ import 'package:bluetooth_chat/app/null_transport.dart';
 import 'package:bluetooth_chat/app/preferences.dart'
     show sharedPreferencesProvider;
 import 'package:bluetooth_chat/app/providers.dart';
+import 'package:bluetooth_chat/core/file/file_transfer_service.dart';
+import 'package:bluetooth_chat/core/identity/device_id.dart';
+import 'package:bluetooth_chat/core/identity/identity.dart';
+import 'package:bluetooth_chat/core/mesh/contact_store.dart';
+import 'package:bluetooth_chat/core/mesh/mesh_router.dart';
 import 'package:bluetooth_chat/data/app_database.dart';
 import 'package:bluetooth_chat/data/file_repository.dart';
+import 'package:bluetooth_chat/data/file_storage.dart';
 import 'package:bluetooth_chat/data/message_repository.dart';
-import 'package:bluetooth_chat/services/chat_service.dart' show PeerActivity;
+import 'package:bluetooth_chat/services/chat_service.dart'
+    show ChatService, PeerActivity, PeerActivityEvent;
 import 'package:bluetooth_chat/services/identity_store.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
@@ -199,6 +206,64 @@ Future<T> _readStream<T>(
 /// racy against system/CI scheduling jitter (too short: flaky failure; too
 /// long: a slow, wasteful test) -- polling converges as soon as the
 /// condition is actually true, and only fails for a genuine regression.
+/// A [ChatService] whose [peerActivity] stream is driven directly by the
+/// test via [emit], rather than by real inbound packets over a mesh --
+/// exactly what the F4 Task 5 review's identity-invalidation regression
+/// needs: two independent instances (standing in for the "before" and
+/// "after" [ChatService] an identity reset's `chatSystemProvider` rebuild
+/// would produce) whose activity streams the test can push into on
+/// demand and independently. Every other dependency (identity/router/
+/// contacts/messages/file plumbing) is a real-but-inert object this fake
+/// never actually exercises -- same posture as
+/// `test/ui/chat_screen_test.dart`'s `_SpyChatService`.
+class _FakeActivityChatService extends ChatService {
+  _FakeActivityChatService({
+    required super.identity,
+    required super.router,
+    required super.contacts,
+    required super.messages,
+    required super.fileTransfer,
+    required super.fileRepository,
+    required super.fileStorage,
+  });
+
+  final _controller = StreamController<PeerActivityEvent>.broadcast();
+
+  @override
+  Stream<PeerActivityEvent> get peerActivity => _controller.stream;
+
+  void emit(String peerHex, PeerActivity activity) {
+    _controller.add(PeerActivityEvent(DeviceId.fromHex(peerHex), activity));
+  }
+}
+
+Future<_FakeActivityChatService> _buildFakeActivityChatService() async {
+  final identity = await Identity.generate(displayName: 'Fake');
+  final contacts = InMemoryContactStore();
+  final router = MeshRouter(
+    identity: identity,
+    transport: NullTransport(),
+    contacts: contacts,
+  );
+  final messages = MessageRepository(AppDatabase(NativeDatabase.memory()));
+  final fileTransfer = FileTransferService(
+    identity: identity,
+    router: router,
+    contacts: contacts,
+  );
+  return _FakeActivityChatService(
+    identity: identity,
+    router: router,
+    contacts: contacts,
+    messages: messages,
+    fileTransfer: fileTransfer,
+    fileRepository: FileRepository(AppDatabase(NativeDatabase.memory())),
+    fileStorage: FileStorage(
+      Directory.systemTemp.createTempSync('providers_test_activity_fake_'),
+    ),
+  );
+}
+
 Future<void> _waitUntil(
   bool Function() condition, {
   Duration timeout = const Duration(seconds: 5),
@@ -646,5 +711,98 @@ void main() {
       expect(events.where((e) => e == PeerActivity.stopped).length, 2);
       expect(events.length, 4);
     });
+
+    test(
+      'survives chatServiceProvider (identity-reset-style) invalidation: '
+      'peerActivityProvider MUST use ref.watch, not ref.read, on '
+      'chatServiceProvider.future -- reading '
+      '`await ref.watch(chatServiceProvider.future)` (providers.dart) makes '
+      'this provider itself a dependent of chatServiceProvider, so '
+      'invalidating chatServiceProvider (exactly what an identity reset '
+      'does by invalidating identityProvider and cascading through '
+      'chatSystemProvider) tears down the old subscription/timer and '
+      'rebuilds, resubscribing to the NEW ChatService instance. A future '
+      'refactor to ref.read would instead leave this provider silently '
+      'frozen on the old (already-superseded, torn-down) instance -- this '
+      'test fails if that regresses.\n\n'
+      'A full two-container mesh identity reset is impractical to drive '
+      'deterministically here (there is no public API to reset '
+      'chatSystemProvider mid-test other than invalidating its own '
+      'dependency chain), so this overrides chatServiceProvider directly '
+      'with two independent fake ChatServices whose peerActivity streams '
+      'the test fully controls -- chatServiceProvider is exactly the '
+      'provider peerActivityProvider watches, so invalidating it exercises '
+      'precisely the same rebuild/resubscribe path an identity reset would.',
+      () async {
+        final fake1 = await _buildFakeActivityChatService();
+        final fake2 = await _buildFakeActivityChatService();
+        var resolveCount = 0;
+
+        final container = ProviderContainer(
+          overrides: [
+            chatServiceProvider.overrideWith((ref) async {
+              resolveCount++;
+              return resolveCount == 1 ? fake1 : fake2;
+            }),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        final peerHex = 'ee' * 16;
+        final events = <PeerActivity>[];
+        container.listen(
+          peerActivityProvider(peerHex),
+          (_, next) => next.whenData(events.add),
+        );
+        await settle();
+
+        // Initial resolution: subscribed to fake1, seeded at `stopped`.
+        expect(resolveCount, 1);
+        expect(events, [PeerActivity.stopped]);
+
+        fake1.emit(peerHex, PeerActivity.typing);
+        await settle();
+        expect(events, [PeerActivity.stopped, PeerActivity.typing]);
+
+        // Invalidate chatServiceProvider directly -- standing in for the
+        // identityProvider invalidation that, in the real app, cascades
+        // through chatSystemProvider to produce a brand-new ChatService.
+        container.invalidate(chatServiceProvider);
+        await settle();
+
+        // chatServiceProvider itself rebuilt and resolved the SECOND fake.
+        expect(resolveCount, 2);
+        // peerActivityProvider rebuilt too (proving the ref.watch, not a
+        // captured/ref.read instance): its generator reran from the top,
+        // re-emitting the `stopped` seed value before resubscribing --
+        // this could only happen if it re-awaited chatServiceProvider.future
+        // and got a fresh subscription.
+        expect(events, [
+          PeerActivity.stopped,
+          PeerActivity.typing,
+          PeerActivity.stopped,
+        ]);
+
+        // Push an event through the NEW instance: only observed if
+        // peerActivityProvider actually resubscribed to it.
+        fake2.emit(peerHex, PeerActivity.recording);
+        await settle();
+        expect(events.last, PeerActivity.recording);
+
+        // The OLD (now-superseded) instance emitting must have NO further
+        // effect -- proving the old subscription was actually torn down
+        // (via peerActivityProvider's `ref.onDispose`), not merely joined
+        // by a second one still listening alongside it.
+        fake1.emit(peerHex, PeerActivity.typing);
+        await settle();
+        expect(events.last, PeerActivity.recording);
+        expect(events, [
+          PeerActivity.stopped,
+          PeerActivity.typing,
+          PeerActivity.stopped,
+          PeerActivity.recording,
+        ]);
+      },
+    );
   });
 }
