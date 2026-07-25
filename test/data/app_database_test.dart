@@ -14,8 +14,8 @@ void main() {
     await db.close();
   });
 
-  test('schemaVersion is 2', () {
-    expect(db.schemaVersion, 2);
+  test('schemaVersion is 3', () {
+    expect(db.schemaVersion, 3);
   });
 
   test('Contacts: BLOB round-trips as bytes, bool round-trips, nullable int can be null and non-null', () async {

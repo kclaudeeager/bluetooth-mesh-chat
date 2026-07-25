@@ -30,7 +30,7 @@ class AppDatabase extends _$AppDatabase {
       AppDatabase(driftDatabase(name: 'bluetooth_chat'));
 
   @override
-  int get schemaVersion => 2;
+  int get schemaVersion => 3;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -38,6 +38,11 @@ class AppDatabase extends _$AppDatabase {
           if (from < 2) {
             // v2 (F1 voice UX): audio duration metadata on files rows.
             await m.addColumn(files, files.durationMs);
+          }
+          if (from < 3) {
+            // v3 (F5 view-once): burn-after-reading metadata on files rows.
+            await m.addColumn(files, files.viewOnce);
+            await m.addColumn(files, files.viewedAt);
           }
         },
       );

@@ -79,6 +79,7 @@ void main() {
       state: state,
       bytesTransferred: bytesTransferred,
       durationMs: durationMs,
+      viewOnce: false,
     );
   }
 

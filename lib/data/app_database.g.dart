@@ -1455,6 +1455,32 @@ class $FilesTable extends Files with TableInfo<$FilesTable, FileRow> {
     type: DriftSqlType.int,
     requiredDuringInsert: false,
   );
+  static const VerificationMeta _viewOnceMeta = const VerificationMeta(
+    'viewOnce',
+  );
+  @override
+  late final GeneratedColumn<bool> viewOnce = GeneratedColumn<bool>(
+    'view_once',
+    aliasedName,
+    false,
+    type: DriftSqlType.bool,
+    requiredDuringInsert: false,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'CHECK ("view_once" IN (0, 1))',
+    ),
+    defaultValue: const Constant(false),
+  );
+  static const VerificationMeta _viewedAtMeta = const VerificationMeta(
+    'viewedAt',
+  );
+  @override
+  late final GeneratedColumn<int> viewedAt = GeneratedColumn<int>(
+    'viewed_at',
+    aliasedName,
+    true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+  );
   @override
   List<GeneratedColumn> get $columns => [
     id,
@@ -1467,6 +1493,8 @@ class $FilesTable extends Files with TableInfo<$FilesTable, FileRow> {
     state,
     bytesTransferred,
     durationMs,
+    viewOnce,
+    viewedAt,
   ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -1554,6 +1582,18 @@ class $FilesTable extends Files with TableInfo<$FilesTable, FileRow> {
         durationMs.isAcceptableOrUnknown(data['duration_ms']!, _durationMsMeta),
       );
     }
+    if (data.containsKey('view_once')) {
+      context.handle(
+        _viewOnceMeta,
+        viewOnce.isAcceptableOrUnknown(data['view_once']!, _viewOnceMeta),
+      );
+    }
+    if (data.containsKey('viewed_at')) {
+      context.handle(
+        _viewedAtMeta,
+        viewedAt.isAcceptableOrUnknown(data['viewed_at']!, _viewedAtMeta),
+      );
+    }
     return context;
   }
 
@@ -1603,6 +1643,14 @@ class $FilesTable extends Files with TableInfo<$FilesTable, FileRow> {
         DriftSqlType.int,
         data['${effectivePrefix}duration_ms'],
       ),
+      viewOnce: attachedDatabase.typeMapping.read(
+        DriftSqlType.bool,
+        data['${effectivePrefix}view_once'],
+      )!,
+      viewedAt: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}viewed_at'],
+      ),
     );
   }
 
@@ -1639,6 +1687,15 @@ class FileRow extends DataClass implements Insertable<FileRow> {
   /// first playback-surface build for incoming ones (probed from the saved
   /// file). Null for non-audio files and for audio rows not yet probed.
   final int? durationMs;
+
+  /// True when this file was sent/received as view-once media (F5): the
+  /// receiver may open it exactly once, after which its bytes are deleted.
+  final bool viewOnce;
+
+  /// Unix-epoch millis when a view-once file was opened (burned); null
+  /// until viewed. Deliberately NOT carried forward by FileRepository.upsert
+  /// — see that class's doc.
+  final int? viewedAt;
   const FileRow({
     required this.id,
     required this.name,
@@ -1650,6 +1707,8 @@ class FileRow extends DataClass implements Insertable<FileRow> {
     required this.state,
     required this.bytesTransferred,
     this.durationMs,
+    required this.viewOnce,
+    this.viewedAt,
   });
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -1667,6 +1726,10 @@ class FileRow extends DataClass implements Insertable<FileRow> {
     map['bytes_transferred'] = Variable<int>(bytesTransferred);
     if (!nullToAbsent || durationMs != null) {
       map['duration_ms'] = Variable<int>(durationMs);
+    }
+    map['view_once'] = Variable<bool>(viewOnce);
+    if (!nullToAbsent || viewedAt != null) {
+      map['viewed_at'] = Variable<int>(viewedAt);
     }
     return map;
   }
@@ -1687,6 +1750,10 @@ class FileRow extends DataClass implements Insertable<FileRow> {
       durationMs: durationMs == null && nullToAbsent
           ? const Value.absent()
           : Value(durationMs),
+      viewOnce: Value(viewOnce),
+      viewedAt: viewedAt == null && nullToAbsent
+          ? const Value.absent()
+          : Value(viewedAt),
     );
   }
 
@@ -1706,6 +1773,8 @@ class FileRow extends DataClass implements Insertable<FileRow> {
       state: serializer.fromJson<String>(json['state']),
       bytesTransferred: serializer.fromJson<int>(json['bytesTransferred']),
       durationMs: serializer.fromJson<int?>(json['durationMs']),
+      viewOnce: serializer.fromJson<bool>(json['viewOnce']),
+      viewedAt: serializer.fromJson<int?>(json['viewedAt']),
     );
   }
   @override
@@ -1722,6 +1791,8 @@ class FileRow extends DataClass implements Insertable<FileRow> {
       'state': serializer.toJson<String>(state),
       'bytesTransferred': serializer.toJson<int>(bytesTransferred),
       'durationMs': serializer.toJson<int?>(durationMs),
+      'viewOnce': serializer.toJson<bool>(viewOnce),
+      'viewedAt': serializer.toJson<int?>(viewedAt),
     };
   }
 
@@ -1736,6 +1807,8 @@ class FileRow extends DataClass implements Insertable<FileRow> {
     String? state,
     int? bytesTransferred,
     Value<int?> durationMs = const Value.absent(),
+    bool? viewOnce,
+    Value<int?> viewedAt = const Value.absent(),
   }) => FileRow(
     id: id ?? this.id,
     name: name ?? this.name,
@@ -1747,6 +1820,8 @@ class FileRow extends DataClass implements Insertable<FileRow> {
     state: state ?? this.state,
     bytesTransferred: bytesTransferred ?? this.bytesTransferred,
     durationMs: durationMs.present ? durationMs.value : this.durationMs,
+    viewOnce: viewOnce ?? this.viewOnce,
+    viewedAt: viewedAt.present ? viewedAt.value : this.viewedAt,
   );
   FileRow copyWithCompanion(FilesCompanion data) {
     return FileRow(
@@ -1764,6 +1839,8 @@ class FileRow extends DataClass implements Insertable<FileRow> {
       durationMs: data.durationMs.present
           ? data.durationMs.value
           : this.durationMs,
+      viewOnce: data.viewOnce.present ? data.viewOnce.value : this.viewOnce,
+      viewedAt: data.viewedAt.present ? data.viewedAt.value : this.viewedAt,
     );
   }
 
@@ -1779,7 +1856,9 @@ class FileRow extends DataClass implements Insertable<FileRow> {
           ..write('direction: $direction, ')
           ..write('state: $state, ')
           ..write('bytesTransferred: $bytesTransferred, ')
-          ..write('durationMs: $durationMs')
+          ..write('durationMs: $durationMs, ')
+          ..write('viewOnce: $viewOnce, ')
+          ..write('viewedAt: $viewedAt')
           ..write(')'))
         .toString();
   }
@@ -1796,6 +1875,8 @@ class FileRow extends DataClass implements Insertable<FileRow> {
     state,
     bytesTransferred,
     durationMs,
+    viewOnce,
+    viewedAt,
   );
   @override
   bool operator ==(Object other) =>
@@ -1810,7 +1891,9 @@ class FileRow extends DataClass implements Insertable<FileRow> {
           other.direction == this.direction &&
           other.state == this.state &&
           other.bytesTransferred == this.bytesTransferred &&
-          other.durationMs == this.durationMs);
+          other.durationMs == this.durationMs &&
+          other.viewOnce == this.viewOnce &&
+          other.viewedAt == this.viewedAt);
 }
 
 class FilesCompanion extends UpdateCompanion<FileRow> {
@@ -1824,6 +1907,8 @@ class FilesCompanion extends UpdateCompanion<FileRow> {
   final Value<String> state;
   final Value<int> bytesTransferred;
   final Value<int?> durationMs;
+  final Value<bool> viewOnce;
+  final Value<int?> viewedAt;
   final Value<int> rowid;
   const FilesCompanion({
     this.id = const Value.absent(),
@@ -1836,6 +1921,8 @@ class FilesCompanion extends UpdateCompanion<FileRow> {
     this.state = const Value.absent(),
     this.bytesTransferred = const Value.absent(),
     this.durationMs = const Value.absent(),
+    this.viewOnce = const Value.absent(),
+    this.viewedAt = const Value.absent(),
     this.rowid = const Value.absent(),
   });
   FilesCompanion.insert({
@@ -1849,6 +1936,8 @@ class FilesCompanion extends UpdateCompanion<FileRow> {
     required String state,
     this.bytesTransferred = const Value.absent(),
     this.durationMs = const Value.absent(),
+    this.viewOnce = const Value.absent(),
+    this.viewedAt = const Value.absent(),
     this.rowid = const Value.absent(),
   }) : id = Value(id),
        name = Value(name),
@@ -1868,6 +1957,8 @@ class FilesCompanion extends UpdateCompanion<FileRow> {
     Expression<String>? state,
     Expression<int>? bytesTransferred,
     Expression<int>? durationMs,
+    Expression<bool>? viewOnce,
+    Expression<int>? viewedAt,
     Expression<int>? rowid,
   }) {
     return RawValuesInsertable({
@@ -1881,6 +1972,8 @@ class FilesCompanion extends UpdateCompanion<FileRow> {
       if (state != null) 'state': state,
       if (bytesTransferred != null) 'bytes_transferred': bytesTransferred,
       if (durationMs != null) 'duration_ms': durationMs,
+      if (viewOnce != null) 'view_once': viewOnce,
+      if (viewedAt != null) 'viewed_at': viewedAt,
       if (rowid != null) 'rowid': rowid,
     });
   }
@@ -1896,6 +1989,8 @@ class FilesCompanion extends UpdateCompanion<FileRow> {
     Value<String>? state,
     Value<int>? bytesTransferred,
     Value<int?>? durationMs,
+    Value<bool>? viewOnce,
+    Value<int?>? viewedAt,
     Value<int>? rowid,
   }) {
     return FilesCompanion(
@@ -1909,6 +2004,8 @@ class FilesCompanion extends UpdateCompanion<FileRow> {
       state: state ?? this.state,
       bytesTransferred: bytesTransferred ?? this.bytesTransferred,
       durationMs: durationMs ?? this.durationMs,
+      viewOnce: viewOnce ?? this.viewOnce,
+      viewedAt: viewedAt ?? this.viewedAt,
       rowid: rowid ?? this.rowid,
     );
   }
@@ -1946,6 +2043,12 @@ class FilesCompanion extends UpdateCompanion<FileRow> {
     if (durationMs.present) {
       map['duration_ms'] = Variable<int>(durationMs.value);
     }
+    if (viewOnce.present) {
+      map['view_once'] = Variable<bool>(viewOnce.value);
+    }
+    if (viewedAt.present) {
+      map['viewed_at'] = Variable<int>(viewedAt.value);
+    }
     if (rowid.present) {
       map['rowid'] = Variable<int>(rowid.value);
     }
@@ -1965,6 +2068,8 @@ class FilesCompanion extends UpdateCompanion<FileRow> {
           ..write('state: $state, ')
           ..write('bytesTransferred: $bytesTransferred, ')
           ..write('durationMs: $durationMs, ')
+          ..write('viewOnce: $viewOnce, ')
+          ..write('viewedAt: $viewedAt, ')
           ..write('rowid: $rowid')
           ..write(')'))
         .toString();
@@ -3301,6 +3406,8 @@ typedef $$FilesTableCreateCompanionBuilder =
       required String state,
       Value<int> bytesTransferred,
       Value<int?> durationMs,
+      Value<bool> viewOnce,
+      Value<int?> viewedAt,
       Value<int> rowid,
     });
 typedef $$FilesTableUpdateCompanionBuilder =
@@ -3315,6 +3422,8 @@ typedef $$FilesTableUpdateCompanionBuilder =
       Value<String> state,
       Value<int> bytesTransferred,
       Value<int?> durationMs,
+      Value<bool> viewOnce,
+      Value<int?> viewedAt,
       Value<int> rowid,
     });
 
@@ -3373,6 +3482,16 @@ class $$FilesTableFilterComposer extends Composer<_$AppDatabase, $FilesTable> {
 
   ColumnFilters<int> get durationMs => $composableBuilder(
     column: $table.durationMs,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<bool> get viewOnce => $composableBuilder(
+    column: $table.viewOnce,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get viewedAt => $composableBuilder(
+    column: $table.viewedAt,
     builder: (column) => ColumnFilters(column),
   );
 }
@@ -3435,6 +3554,16 @@ class $$FilesTableOrderingComposer
     column: $table.durationMs,
     builder: (column) => ColumnOrderings(column),
   );
+
+  ColumnOrderings<bool> get viewOnce => $composableBuilder(
+    column: $table.viewOnce,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get viewedAt => $composableBuilder(
+    column: $table.viewedAt,
+    builder: (column) => ColumnOrderings(column),
+  );
 }
 
 class $$FilesTableAnnotationComposer
@@ -3479,6 +3608,12 @@ class $$FilesTableAnnotationComposer
     column: $table.durationMs,
     builder: (column) => column,
   );
+
+  GeneratedColumn<bool> get viewOnce =>
+      $composableBuilder(column: $table.viewOnce, builder: (column) => column);
+
+  GeneratedColumn<int> get viewedAt =>
+      $composableBuilder(column: $table.viewedAt, builder: (column) => column);
 }
 
 class $$FilesTableTableManager
@@ -3519,6 +3654,8 @@ class $$FilesTableTableManager
                 Value<String> state = const Value.absent(),
                 Value<int> bytesTransferred = const Value.absent(),
                 Value<int?> durationMs = const Value.absent(),
+                Value<bool> viewOnce = const Value.absent(),
+                Value<int?> viewedAt = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => FilesCompanion(
                 id: id,
@@ -3531,6 +3668,8 @@ class $$FilesTableTableManager
                 state: state,
                 bytesTransferred: bytesTransferred,
                 durationMs: durationMs,
+                viewOnce: viewOnce,
+                viewedAt: viewedAt,
                 rowid: rowid,
               ),
           createCompanionCallback:
@@ -3545,6 +3684,8 @@ class $$FilesTableTableManager
                 required String state,
                 Value<int> bytesTransferred = const Value.absent(),
                 Value<int?> durationMs = const Value.absent(),
+                Value<bool> viewOnce = const Value.absent(),
+                Value<int?> viewedAt = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => FilesCompanion.insert(
                 id: id,
@@ -3557,6 +3698,8 @@ class $$FilesTableTableManager
                 state: state,
                 bytesTransferred: bytesTransferred,
                 durationMs: durationMs,
+                viewOnce: viewOnce,
+                viewedAt: viewedAt,
                 rowid: rowid,
               ),
           withReferenceMapper: (p0) => p0

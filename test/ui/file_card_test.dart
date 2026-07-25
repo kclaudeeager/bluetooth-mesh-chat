@@ -76,6 +76,7 @@ void main() {
         direction: 'outgoing',
         state: 'transferring',
         bytesTransferred: 500,
+        viewOnce: false,
       ),
     );
 
@@ -98,6 +99,7 @@ void main() {
         direction: 'incoming',
         state: 'offering',
         bytesTransferred: 0,
+        viewOnce: false,
       ),
     );
 
@@ -122,6 +124,7 @@ void main() {
         direction: 'incoming',
         state: 'complete',
         bytesTransferred: 2048,
+        viewOnce: false,
       ),
       isMine: false,
     );
@@ -147,6 +150,7 @@ void main() {
         direction: 'outgoing',
         state: 'complete',
         bytesTransferred: 1024,
+        viewOnce: false,
       ),
     );
 
@@ -167,6 +171,7 @@ void main() {
         direction: 'outgoing',
         state: 'failed',
         bytesTransferred: 200,
+        viewOnce: false,
       ),
     );
 
@@ -187,6 +192,7 @@ void main() {
         direction: 'outgoing',
         state: 'cancelled',
         bytesTransferred: 200,
+        viewOnce: false,
       ),
     );
 
@@ -224,6 +230,7 @@ void main() {
           direction: 'incoming',
           state: 'complete',
           bytesTransferred: 4,
+          viewOnce: false,
         ),
         isMine: false,
       );
@@ -254,6 +261,7 @@ void main() {
           direction: 'incoming',
           state: 'complete',
           bytesTransferred: 4,
+          viewOnce: false,
         ),
         isMine: false,
       );
@@ -277,6 +285,7 @@ void main() {
           direction: 'outgoing',
           state: 'complete',
           bytesTransferred: 4,
+          viewOnce: false,
         ),
       );
 
@@ -316,6 +325,7 @@ void main() {
           direction: 'incoming',
           state: 'complete',
           bytesTransferred: 68,
+          viewOnce: false,
         ),
         isMine: false,
       );
@@ -342,6 +352,7 @@ void main() {
           direction: 'incoming',
           state: 'complete',
           bytesTransferred: 2048,
+          viewOnce: false,
         ),
         isMine: false,
       );
