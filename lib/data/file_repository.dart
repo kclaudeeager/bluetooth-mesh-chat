@@ -321,6 +321,13 @@ class FileRepository {
     return (_db.select(_db.files)
           ..where((t) =>
               t.viewOnce.equals(true) &
+              // Incoming only: an OUTGOING view-once row is permanently
+              // (viewOnce, localPath=null, viewedAt=null) because the sender
+              // deliberately keeps no plaintext copy, so it would otherwise
+              // match forever and make the startup sweep do unbounded no-op
+              // path reconstructions that grow with send history. The sender
+              // never wrote bytes to disk, so it can never have an orphan.
+              t.direction.equals('incoming') &
               t.localPath.isNull() &
               t.viewedAt.isNull()))
         .get();

@@ -491,6 +491,18 @@ void main() {
           id: alreadyViewed, state: TransferState.complete, viewOnce: true));
       await repo.markViewed(alreadyViewedHex, 1000);
 
+      // OUTGOING view-once (the sender's own row): permanently viewOnce +
+      // localPath=null + viewedAt=null because the sender keeps no copy.
+      // Must NOT be a candidate -- the sender never wrote bytes, so it can
+      // never orphan plaintext, and matching it would make the startup sweep
+      // grow unboundedly with send history.
+      final ownSent = fileId(45);
+      await repo.upsert(progressOf(
+          id: ownSent,
+          state: TransferState.complete,
+          viewOnce: true,
+          direction: TransferDirection.outgoing));
+
       final rows = await repo.viewOnceOrphanCandidates();
       expect(
         rows.map((r) => r.id).toSet(),
