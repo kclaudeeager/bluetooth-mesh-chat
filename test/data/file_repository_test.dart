@@ -213,6 +213,20 @@ void main() {
       expect(row.state, 'complete');
       expect(row.bytesTransferred, 100);
     });
+
+    test('clearLocalPaths nulls every localPath but keeps rows', () async {
+      final repo = FileRepository(db);
+      await repo.saveOutgoingCopy(
+          id: 'a1', name: 'a', mime: 'x', size: 1, localPath: '/tmp/a');
+      await repo.saveOutgoingCopy(
+          id: 'b1', name: 'b', mime: 'x', size: 1, localPath: '/tmp/b');
+
+      await repo.clearLocalPaths();
+
+      expect((await repo.byId('a1'))!.localPath, isNull);
+      expect((await repo.byId('b1'))!.localPath, isNull);
+      expect((await repo.byId('b1'))!.name, 'b'); // row itself preserved
+    });
   });
 
   group('watchAll', () {

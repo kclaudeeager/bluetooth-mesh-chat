@@ -51,7 +51,7 @@ class FileStorage {
     required String name,
     required Uint8List bytes,
   }) async {
-    final receivedDir = Directory('${baseDir.path}${Platform.pathSeparator}received');
+    final receivedDir = Directory(_receivedDirPath);
     await receivedDir.create(recursive: true);
 
     final safeName = _sanitize(name);
@@ -60,6 +60,39 @@ class FileStorage {
     );
     await out.writeAsBytes(bytes, flush: true);
     return out.path;
+  }
+
+  /// The single source of truth for the `received/` directory's path --
+  /// [save]/[saveBytes] (writes), [receivedBytesUsed], and [clearReceived]
+  /// (reads/deletes) all derive it from here so there is exactly one place
+  /// that knows the on-disk layout.
+  String get _receivedDirPath =>
+      '${baseDir.path}${Platform.pathSeparator}received';
+
+  /// Total bytes currently stored under `received/` (0 if nothing saved).
+  Future<int> receivedBytesUsed() async {
+    final dir = Directory(_receivedDirPath);
+    if (!await dir.exists()) return 0;
+    var total = 0;
+    await for (final entity in dir.list()) {
+      if (entity is File) total += await entity.length();
+    }
+    return total;
+  }
+
+  /// Deletes every saved file under `received/`. Missing dir is a no-op.
+  Future<void> clearReceived() async {
+    final dir = Directory(_receivedDirPath);
+    if (!await dir.exists()) return;
+    await for (final entity in dir.list()) {
+      if (entity is File) {
+        try {
+          await entity.delete();
+        } catch (_) {
+          // Best-effort: a locked/vanished file must not abort the sweep.
+        }
+      }
+    }
   }
 
   /// Strips path separators and `..` segments from [name] so it can never

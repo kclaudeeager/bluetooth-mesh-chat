@@ -160,4 +160,13 @@ class FileRepository {
 
   /// Reactive list of every file row (for a future transfers screen).
   Stream<List<FileRow>> watchAll() => _db.select(_db.files).watch();
+
+  /// Nulls `localPath` on every row — used by the storage "clear received
+  /// files" action after the bytes are deleted from disk, so no row points
+  /// at a dangling path. Rows themselves are kept (transfer history).
+  Future<void> clearLocalPaths() {
+    return _db.update(_db.files).write(
+          const FilesCompanion(localPath: Value(null)),
+        );
+  }
 }
