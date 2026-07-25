@@ -99,7 +99,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          ...testOverrides(),
+          ...await testOverrides(),
           conversationsProvider.overrideWith(
             (ref) => Stream.value([dmConvo, nearbyConvo]),
           ),
@@ -160,7 +160,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             conversationsProvider.overrideWith(
               (ref) => Stream.value(const <Conversation>[]),
             ),
@@ -190,7 +190,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             conversationsProvider.overrideWith(
               (ref) => Stream.value(const <Conversation>[]),
             ),
@@ -243,7 +243,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             conversationsProvider.overrideWith(
               (ref) => Stream.value(const <Conversation>[]),
             ),
@@ -283,7 +283,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             conversationsProvider.overrideWith(
               (ref) => Stream.value([dmConvo]),
             ),
@@ -318,7 +318,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             conversationsProvider.overrideWith(
               (ref) => Stream.value(const <Conversation>[]),
             ),
@@ -345,7 +345,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             conversationsProvider.overrideWith(
               (ref) => Stream.value(const <Conversation>[]),
             ),
@@ -394,7 +394,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             conversationsProvider.overrideWith(
               (ref) => Stream.value(const <Conversation>[]),
             ),

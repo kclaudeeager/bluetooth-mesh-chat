@@ -18,7 +18,7 @@ void main() {
 
       await tester.pumpWidget(
         ProviderScope(
-          overrides: testOverrides(blePermissions: blePermissions),
+          overrides: await testOverrides(blePermissions: blePermissions),
           child: const App(),
         ),
       );
@@ -74,7 +74,7 @@ void main() {
 
       await tester.pumpWidget(
         ProviderScope(
-          overrides: testOverrides(blePermissions: blePermissions),
+          overrides: await testOverrides(blePermissions: blePermissions),
           child: const App(),
         ),
       );
@@ -150,7 +150,7 @@ void main() {
 
       await tester.pumpWidget(
         ProviderScope(
-          overrides: testOverrides(blePermissions: blePermissions),
+          overrides: await testOverrides(blePermissions: blePermissions),
           child: const App(),
         ),
       );
@@ -204,7 +204,7 @@ void main() {
 
       await tester.pumpWidget(
         ProviderScope(
-          overrides: testOverrides(blePermissions: blePermissions),
+          overrides: await testOverrides(blePermissions: blePermissions),
           child: const App(),
         ),
       );

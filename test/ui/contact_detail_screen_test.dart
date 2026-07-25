@@ -38,7 +38,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          ...testOverrides(),
+          ...await testOverrides(),
           contactVerificationProvider(
             contactId,
           ).overrideWith((ref) => Stream.value(verification)),

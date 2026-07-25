@@ -82,7 +82,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             networkAddressProvider.overrideWithValue(fakeNetwork),
             webShareServiceProvider.overrideWithValue(fakeService),
           ],
@@ -142,7 +142,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             networkAddressProvider.overrideWithValue(fakeNetwork),
             webShareServiceProvider.overrideWithValue(fakeService),
           ],
@@ -206,7 +206,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             networkAddressProvider.overrideWithValue(fakeNetwork),
             webShareServiceProvider.overrideWithValue(fakeService),
           ],
@@ -258,7 +258,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             networkAddressProvider.overrideWithValue(fakeNetwork),
             webShareServiceProvider.overrideWithValue(fakeService),
           ],
