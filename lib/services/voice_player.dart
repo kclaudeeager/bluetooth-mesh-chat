@@ -39,6 +39,12 @@ abstract class VoicePlayer {
   /// The duration of the currently-loaded file, if known yet.
   Duration? get duration;
 
+  /// Reads the total duration of the audio file at [path] WITHOUT touching
+  /// the shared playback state ([currentPath]/streams) -- implementations
+  /// use a throwaway decoder. Returns null if the duration can't be
+  /// determined (missing/corrupt file).
+  Future<Duration?> probeDuration(String path);
+
   Future<void> dispose();
 }
 
@@ -79,6 +85,18 @@ class JustAudioVoicePlayer implements VoicePlayer {
 
   @override
   Duration? get duration => _player.duration;
+
+  @override
+  Future<Duration?> probeDuration(String path) async {
+    final probe = AudioPlayer();
+    try {
+      return await probe.setFilePath(path);
+    } catch (_) {
+      return null;
+    } finally {
+      await probe.dispose();
+    }
+  }
 
   @override
   Future<void> dispose() => _player.dispose();

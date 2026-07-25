@@ -136,6 +136,71 @@ class MeshRouter {
     return p;
   }
 
+  /// Ephemeral, fire-and-forget send restricted to the single live direct
+  /// link bound to [recipient] (a reverse lookup of `_directPeers`): built
+  /// with ttl 1 and flags 0, registered in the dedup cache, and dispatched
+  /// via `_sendTo` ONLY — never `_fanOut` (no relaying by us) and never
+  /// `_maybeStore` (no store-and-forward queueing). [recipient] not
+  /// currently a direct peer -> returns `false` immediately: silent drop,
+  /// no queue, no retry.
+  ///
+  /// All transport errors encountered while sending are swallowed, and this
+  /// still returns `true`: the packet was genuinely dispatched, and for an
+  /// ephemeral, high-frequency signal (e.g. a typing indicator) losing it
+  /// in flight is an acceptable, silent outcome — the return value is
+  /// "was this attempted on a live link", not a delivery receipt.
+  ///
+  /// [type] must not be [PacketType.message]: DMs need [sendPacket]'s
+  /// store-and-forward path. That misuse throws [ArgumentError] — a real,
+  /// always-on throw (not an `assert`, which compiles out of release
+  /// builds) — synchronously, before any async work begins.
+  Future<bool> sendDirectEphemeral({
+    required PacketType type,
+    required DeviceId recipient,
+    required Uint8List payload,
+  }) {
+    if (type == PacketType.message) {
+      throw ArgumentError.value(
+        type,
+        'type',
+        'sendDirectEphemeral must not be used for PacketType.message; '
+            'use sendPacket for store-and-forward-eligible DMs',
+      );
+    }
+    return _sendDirectEphemeral(
+        type: type, recipient: recipient, payload: payload);
+  }
+
+  Future<bool> _sendDirectEphemeral({
+    required PacketType type,
+    required DeviceId recipient,
+    required Uint8List payload,
+  }) async {
+    PeerId? link;
+    for (final entry in _directPeers.entries) {
+      if (entry.value == recipient) {
+        link = entry.key;
+        break;
+      }
+    }
+    if (link == null) return false;
+    final p = await _builder.build(
+      type: type,
+      recipient: recipient,
+      payload: payload,
+      flags: 0,
+      ttl: 1,
+    );
+    _dedup.checkAndAdd(p.messageId); // never re-process own packet
+    try {
+      await _sendTo(link, _codec.encode(p));
+    } catch (_) {
+      // Ephemeral: any transport failure in flight is an acceptable, silent
+      // loss (see doc comment above) — do not surface it to the caller.
+    }
+    return true;
+  }
+
   Future<void> announce({PeerId? to}) async {
     final payload = AnnouncePayload(
       ed25519PublicKey: await identity.ed25519PublicBytes,
@@ -235,8 +300,16 @@ class MeshRouter {
     // — or a re-inflation attempt — and must not reassign who's on the
     // other end; contacts still learned it above, so signature
     // verification and relaying keep working for it either way.
+    // Additive liveness gate: only bind when this announce carries the
+    // full maxTtl, i.e. it was built fresh by its own sender (PacketBuilder
+    // defaults ttl to maxTtl) rather than having traveled through at least
+    // one relay (every relay hop decrements ttl in `_maybeRelay`). A
+    // relayed announce can therefore no longer steal an UNBOUND link slot
+    // from the true neighbor. This does not weaken the sticky
+    // `boundTo == null || boundTo == p.senderId` guard above/below it
+    // (unchanged) — it only narrows when that guard is allowed to act.
     final boundTo = _directPeers[from];
-    if (boundTo == null || boundTo == p.senderId) {
+    if (p.ttl == maxTtl && (boundTo == null || boundTo == p.senderId)) {
       _directPeers[from] = p.senderId;
       _peerConnected.add(p.senderId);
       for (final bytes in _forwardQueue.takeFor(p.senderId)) {
@@ -265,6 +338,13 @@ class MeshRouter {
   }
 
   Future<void> _maybeRelay(Packet p, PeerId arrivedFrom) async {
+    // Belt-and-braces: status packets (ttl 1, single-hop only by design —
+    // see sendDirectEphemeral) must never be relayed even if one somehow
+    // arrives with ttl > 1. ttl is unsigned (see PacketCodec.signingBytes),
+    // so an on-path attacker could otherwise re-inflate a status packet's
+    // ttl to make us re-flood it; this guard is load-bearing against that,
+    // not redundant with the ttl<=1 check below.
+    if (p.type == PacketType.status) return;
     if (p.ttl <= 1) return;
     final bytes = _codec.encode(p.copyWith(ttl: p.ttl - 1));
     await _fanOut(bytes, except: arrivedFrom);

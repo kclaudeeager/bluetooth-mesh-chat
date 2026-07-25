@@ -8,6 +8,7 @@ import 'package:share_plus/share_plus.dart';
 
 import '../../app/providers.dart';
 import '../../data/app_database.dart' hide Contact;
+import '../media/media_viewer_screen.dart';
 
 /// Renders one `kind:'file'` chat message -- the file-attachment
 /// counterpart of `MessageBubble` (which renders `kind:'text'`). Watches
@@ -183,8 +184,10 @@ class FileCard extends ConsumerWidget {
   ) {
     final localPath = row.localPath;
     final showThumbnail = row.mime.startsWith('image/') && localPath != null;
+    final viewable =
+        localPath != null && viewerKindFor(row.mime) != ViewerKind.unsupported;
 
-    return Row(
+    final content = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
         if (showThumbnail)
@@ -260,6 +263,24 @@ class FileCard extends ConsumerWidget {
             ),
           ),
       ],
+    );
+
+    if (!viewable) return content;
+    return InkWell(
+      key: Key('file-card-view-${message.id}'),
+      borderRadius: BorderRadius.circular(8),
+      onTap: () {
+        Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => MediaViewerScreen(
+              path: localPath,
+              mime: row.mime,
+              name: row.name,
+            ),
+          ),
+        );
+      },
+      child: content,
     );
   }
 

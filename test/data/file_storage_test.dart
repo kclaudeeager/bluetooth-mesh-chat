@@ -155,4 +155,68 @@ void main() {
       );
     });
   });
+
+  group('FileStorage.pathFor', () {
+    test('matches the actual path saveBytes writes to', () async {
+      final storage = FileStorage(tempDir);
+      final actual = await storage.saveBytes(
+        id: 'cafef00d',
+        name: 'clip.m4a',
+        bytes: Uint8List.fromList([1, 2, 3]),
+      );
+
+      expect(storage.pathFor(id: 'cafef00d', name: 'clip.m4a'), actual);
+    });
+
+    test('sanitizes name the same way saveBytes does, without touching disk',
+        () async {
+      final storage = FileStorage(tempDir);
+      final predicted =
+          storage.pathFor(id: 'id1', name: '../../etc/passwd');
+
+      final actual = await storage.saveBytes(
+        id: 'id1',
+        name: '../../etc/passwd',
+        bytes: Uint8List.fromList([9]),
+      );
+
+      expect(predicted, actual);
+    });
+
+    test('does not create the received/ directory or any file', () async {
+      final storage = FileStorage(tempDir);
+      storage.pathFor(id: 'x', name: 'y.txt');
+
+      expect(
+        Directory(
+          '${tempDir.path}${Platform.pathSeparator}received',
+        ).existsSync(),
+        isFalse,
+      );
+    });
+  });
+
+  group('FileStorage.receivedBytesUsed / clearReceived', () {
+    test('receivedBytesUsed sums saved files; clearReceived empties the dir',
+        () async {
+      final storage = FileStorage(tempDir);
+      await storage.saveBytes(id: 'aa', name: 'a.bin', bytes: Uint8List(10));
+      await storage.saveBytes(id: 'bb', name: 'b.bin', bytes: Uint8List(30));
+
+      expect(await storage.receivedBytesUsed(), 40);
+
+      await storage.clearReceived();
+      expect(await storage.receivedBytesUsed(), 0);
+
+      // Idempotent / missing dir is a no-op.
+      await storage.clearReceived();
+      expect(await storage.receivedBytesUsed(), 0);
+    });
+
+    test('receivedBytesUsed is 0 when nothing has been saved (dir missing)',
+        () async {
+      final storage = FileStorage(tempDir);
+      expect(await storage.receivedBytesUsed(), 0);
+    });
+  });
 }

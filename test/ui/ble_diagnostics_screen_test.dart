@@ -34,7 +34,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          ...testOverrides(),
+          ...await testOverrides(),
           bleLogSinkProvider.overrideWithValue(sink),
           bleRadioStateProvider.overrideWith((ref) => Stream.value(state)),
         ],

@@ -6,6 +6,7 @@ import 'package:bluetooth_chat/core/mesh/contact_store.dart';
 import 'package:bluetooth_chat/core/protocol/announce_payload.dart';
 import 'package:bluetooth_chat/data/app_database.dart' hide Contact;
 import 'package:bluetooth_chat/data/message_repository.dart';
+import 'package:bluetooth_chat/services/chat_service.dart' show PeerActivity;
 import 'package:bluetooth_chat/ui/home/home_screen.dart';
 import 'package:bluetooth_chat/ui/widgets/delivery_tick.dart';
 import 'package:bluetooth_low_energy/bluetooth_low_energy.dart'
@@ -99,7 +100,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          ...testOverrides(),
+          ...await testOverrides(),
           conversationsProvider.overrideWith(
             (ref) => Stream.value([dmConvo, nearbyConvo]),
           ),
@@ -160,7 +161,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             conversationsProvider.overrideWith(
               (ref) => Stream.value(const <Conversation>[]),
             ),
@@ -190,7 +191,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             conversationsProvider.overrideWith(
               (ref) => Stream.value(const <Conversation>[]),
             ),
@@ -243,7 +244,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             conversationsProvider.overrideWith(
               (ref) => Stream.value(const <Conversation>[]),
             ),
@@ -283,7 +284,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             conversationsProvider.overrideWith(
               (ref) => Stream.value([dmConvo]),
             ),
@@ -318,7 +319,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             conversationsProvider.overrideWith(
               (ref) => Stream.value(const <Conversation>[]),
             ),
@@ -340,12 +341,39 @@ void main() {
   );
 
   testWidgets(
+    'gear icon on Home opens Settings',
+    (tester) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...await testOverrides(),
+            conversationsProvider.overrideWith(
+              (ref) => Stream.value(const <Conversation>[]),
+            ),
+          ],
+          child: MaterialApp(home: HomeScreen(displayName: 'Alice')),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('home-settings-button')), findsOneWidget);
+      expect(find.byKey(const Key('settings-screen')), findsNothing);
+
+      await tester.tap(find.byKey(const Key('home-settings-button')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('settings-screen')), findsOneWidget);
+      expect(find.byKey(const Key('home-screen')), findsNothing);
+    },
+  );
+
+  testWidgets(
     'Tapping the Nearby broadcast tile opens the Nearby channel ChatScreen',
     (tester) async {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             conversationsProvider.overrideWith(
               (ref) => Stream.value(const <Conversation>[]),
             ),
@@ -394,7 +422,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             conversationsProvider.overrideWith(
               (ref) => Stream.value(const <Conversation>[]),
             ),
@@ -474,6 +502,180 @@ void main() {
 
         expect(find.text('Bluetooth unavailable'), findsOneWidget);
         expect(bannerInkWell(tester).onTap, isNull);
+      },
+    );
+  });
+
+  group('F4 Task 5: chats list online dot + activity subtitle', () {
+    testWidgets(
+      'a DM row shows the online dot when the contact is in '
+      'onlineContactsProvider, and no dot when it is not',
+      (tester) async {
+        final onlineConvo = Conversation(
+          id: MessageRepository.dmConversationId(bobId),
+          kind: 'dm',
+          contactId: bobId.hex,
+        );
+        final carolId = DeviceId.fromHex('c3' * 16);
+        final offlineConvo = Conversation(
+          id: MessageRepository.dmConversationId(carolId),
+          kind: 'dm',
+          contactId: carolId.hex,
+        );
+        final contactStore = _FakeContactStore([
+          _contact(bobId, 'Bob'),
+          _contact(carolId, 'Carol'),
+        ]);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              ...await testOverrides(),
+              conversationsProvider.overrideWith(
+                (ref) => Stream.value([onlineConvo, offlineConvo]),
+              ),
+              conversationMessagesProvider(
+                onlineConvo.id,
+              ).overrideWith((ref) => Stream.value(const <Message>[])),
+              conversationMessagesProvider(
+                offlineConvo.id,
+              ).overrideWith((ref) => Stream.value(const <Message>[])),
+              contactStoreProvider.overrideWith((ref) async => contactStore),
+              myDeviceIdProvider.overrideWith((ref) async => myId),
+              onlineContactsProvider.overrideWith(
+                (ref) => Stream.value({bobId.hex}),
+              ),
+              peerActivityProvider(
+                bobId.hex,
+              ).overrideWith((ref) => Stream.value(PeerActivity.stopped)),
+              peerActivityProvider(
+                carolId.hex,
+              ).overrideWith((ref) => Stream.value(PeerActivity.stopped)),
+            ],
+            child: MaterialApp(home: HomeScreen(displayName: 'Alice')),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(Key('chats-online-dot-${bobId.hex}')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(Key('chats-online-dot-${carolId.hex}')),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      "a DM row's subtitle swaps to the peer's non-stopped activity, and "
+      'falls back to the last-message preview once activity is stopped',
+      (tester) async {
+        final dmConvo = Conversation(
+          id: MessageRepository.dmConversationId(bobId),
+          kind: 'dm',
+          contactId: bobId.hex,
+        );
+        final dmMessages = [
+          Message(
+            id: 'm-dm-1',
+            conversationId: dmConvo.id,
+            senderId: bobId.hex,
+            kind: 'text',
+            body: 'Hello there',
+            status: 'received',
+            createdAt: 1000,
+          ),
+        ];
+        final contactStore = _FakeContactStore([_contact(bobId, 'Bob')]);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              ...await testOverrides(),
+              conversationsProvider.overrideWith(
+                (ref) => Stream.value([dmConvo]),
+              ),
+              conversationMessagesProvider(
+                dmConvo.id,
+              ).overrideWith((ref) => Stream.value(dmMessages)),
+              contactStoreProvider.overrideWith((ref) async => contactStore),
+              myDeviceIdProvider.overrideWith((ref) async => myId),
+              onlineContactsProvider.overrideWith(
+                (ref) => Stream.value(const <String>{}),
+              ),
+              peerActivityProvider(
+                bobId.hex,
+              ).overrideWith((ref) => Stream.value(PeerActivity.typing)),
+            ],
+            child: MaterialApp(home: HomeScreen(displayName: 'Alice')),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final dmTile = find.byKey(Key('conversation-tile-${dmConvo.id}'));
+        expect(
+          find.descendant(
+            of: dmTile,
+            matching: find.byKey(Key('chats-activity-${bobId.hex}')),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: dmTile, matching: find.text('typing…')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: dmTile, matching: find.text('Hello there')),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      "recording voice… shown for a DM row while the peer's activity is "
+      'recording',
+      (tester) async {
+        final dmConvo = Conversation(
+          id: MessageRepository.dmConversationId(bobId),
+          kind: 'dm',
+          contactId: bobId.hex,
+        );
+        final contactStore = _FakeContactStore([_contact(bobId, 'Bob')]);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              ...await testOverrides(),
+              conversationsProvider.overrideWith(
+                (ref) => Stream.value([dmConvo]),
+              ),
+              conversationMessagesProvider(
+                dmConvo.id,
+              ).overrideWith((ref) => Stream.value(const <Message>[])),
+              contactStoreProvider.overrideWith((ref) async => contactStore),
+              myDeviceIdProvider.overrideWith((ref) async => myId),
+              onlineContactsProvider.overrideWith(
+                (ref) => Stream.value(const <String>{}),
+              ),
+              peerActivityProvider(
+                bobId.hex,
+              ).overrideWith((ref) => Stream.value(PeerActivity.recording)),
+            ],
+            child: MaterialApp(home: HomeScreen(displayName: 'Alice')),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final dmTile = find.byKey(Key('conversation-tile-${dmConvo.id}'));
+        expect(
+          find.descendant(
+            of: dmTile,
+            matching: find.text('recording voice…'),
+          ),
+          findsOneWidget,
+        );
       },
     );
   });

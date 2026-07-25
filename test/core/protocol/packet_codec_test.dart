@@ -159,4 +159,9 @@ void main() {
     relayed.payload[0] = 123;
     expect(p.payload[0], isNot(123)); // original unaffected
   });
+
+  test('status has wire value 0x05 and round-trips fromWire', () {
+    expect(PacketType.status.wire, 0x05);
+    expect(PacketType.fromWire(0x05), PacketType.status);
+  });
 }

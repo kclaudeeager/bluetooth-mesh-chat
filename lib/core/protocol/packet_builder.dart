@@ -27,11 +27,15 @@ class PacketBuilder {
     int flags = 0,
     Uint8List? messageId,
     int? timestamp,
+    int? ttl,
   }) async {
+    if (ttl != null && (ttl < 1 || ttl > 255)) {
+      throw ArgumentError.value(ttl, 'ttl', 'must be 1..255');
+    }
     final unsigned = Packet(
       version: PacketCodec.version,
       type: type,
-      ttl: maxTtl,
+      ttl: ttl ?? maxTtl,
       flags: flags,
       // Both optional: a caller (e.g. ChatService, encrypting a DM before a
       // Packet exists) may pin these to values it already computed an AAD

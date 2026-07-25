@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -60,6 +61,7 @@ class ChatNode {
     int Function()? chatClock,
     Directory? fileDir,
     FileStorage? fileStorageOverride,
+    bool Function()? shareActivity,
   }) async {
     final identity = await Identity.generate(displayName: name);
     final contacts = InMemoryContactStore();
@@ -79,6 +81,13 @@ class ChatNode {
     );
     await fileTransfer.start();
     final fileRepository = FileRepository(db);
+    // Mirrors the composition root's `fileTransfer.events` -> `upsert`
+    // wiring (`lib/app/providers.dart`), which this unit-test harness
+    // otherwise has no equivalent of -- needed so a view-once sendFileDm
+    // (which deliberately skips `saveOutgoingCopy`) still gets its sender
+    // row created/kept in sync via the transfer's own progress events, the
+    // same way it works in the real app.
+    fileTransfer.events.listen((p) => unawaited(fileRepository.upsert(p)));
     final fileStorage = fileStorageOverride ??
         FileStorage(
           fileDir ?? Directory.systemTemp.createTempSync('chat_service_test_'),
@@ -92,6 +101,7 @@ class ChatNode {
       fileRepository: fileRepository,
       fileStorage: fileStorage,
       clock: chatClock,
+      shareActivity: shareActivity,
     );
     await chat.start();
     return ChatNode._(
@@ -748,6 +758,252 @@ void main() {
       // this reaches 'sent' exactly as the happy-path test above does --
       // the point is it's NOT left at 'sending'.
       expect(rows.single.status, 'sent');
+    });
+
+    test(
+      'sendFileDm persists durationMs on the files row when provided '
+      '(voice notes carry their recorded duration)',
+      () async {
+        final net = InMemoryNetwork();
+        final a = await ChatNode.create(net, 'A');
+        final b = await ChatNode.create(net, 'B');
+        net.link('A', 'B');
+        await settle();
+
+        final bId = await b.id;
+
+        await a.chat.sendFileDm(
+          to: bId,
+          name: 'voice-1.m4a',
+          mime: 'audio/mp4',
+          bytes: Uint8List.fromList(List.filled(32, 1)),
+          durationMs: 4700,
+        );
+        await settle(30);
+
+        final convo = await a.messages.ensureDm(bId);
+        final rows = await a.messagesIn(convo.id);
+        expect(rows, hasLength(1));
+        final aFileRow = await a.fileRepository.byId(rows.single.fileId!);
+        expect(aFileRow, isNotNull);
+        expect(aFileRow!.durationMs, 4700);
+      },
+    );
+
+    test(
+      'sendFileDm(viewOnce: true) leaves NO localPath on the sender row '
+      '(no outgoing copy persisted) while still marking the message sent '
+      'and the transfer reaching the recipient',
+      () async {
+        final net = InMemoryNetwork();
+        final a = await ChatNode.create(net, 'A');
+        final b = await ChatNode.create(net, 'B');
+        net.link('A', 'B');
+        await settle();
+
+        final bId = await b.id;
+        final bytes = Uint8List.fromList(List.generate(500, (i) => i % 256));
+
+        await a.chat.sendFileDm(
+          to: bId,
+          name: 'photo.jpg',
+          mime: 'image/jpeg',
+          bytes: bytes,
+          viewOnce: true,
+        );
+        await settle(30);
+
+        final convo = await a.messages.ensureDm(bId);
+        final rows = await a.messagesIn(convo.id);
+        expect(rows, hasLength(1));
+        expect(rows.single.kind, 'file');
+        expect(rows.single.status, 'sent');
+
+        // Sender keeps NO plaintext copy: the row exists (from the transfer
+        // events -> upsert path) and is marked viewOnce, but has no
+        // localPath -- `saveOutgoingCopy`/`fileStorage.saveBytes` must not
+        // have run.
+        final aFileRow = await a.fileRepository.byId(rows.single.fileId!);
+        expect(aFileRow, isNotNull);
+        expect(aFileRow!.viewOnce, isTrue);
+        expect(aFileRow.localPath, isNull);
+
+        // The transfer itself still actually reached B.
+        final fileIdBytes = _hexToBytes(rows.single.fileId!);
+        final bProgress =
+            await _waitForFileComplete(b.fileTransfer, fileIdBytes);
+        expect(bProgress.state, TransferState.complete);
+        expect(bProgress.direction, TransferDirection.incoming);
+      },
+    );
+
+    test(
+      'sendFileDm(viewOnce: true) for a voice note persists durationMs '
+      'on the sender row with no local copy',
+      () async {
+        final net = InMemoryNetwork();
+        final a = await ChatNode.create(net, 'A');
+        final b = await ChatNode.create(net, 'B');
+        net.link('A', 'B');
+        await settle();
+
+        final bId = await b.id;
+
+        await a.chat.sendFileDm(
+          to: bId,
+          name: 'voice-1.m4a',
+          mime: 'audio/mp4',
+          bytes: Uint8List.fromList(List.filled(32, 1)),
+          durationMs: 4700,
+          viewOnce: true,
+        );
+        await settle(30);
+
+        final convo = await a.messages.ensureDm(bId);
+        final rows = await a.messagesIn(convo.id);
+        expect(rows, hasLength(1));
+
+        final aFileRow = await a.fileRepository.byId(rows.single.fileId!);
+        expect(aFileRow, isNotNull);
+        expect(aFileRow!.durationMs, 4700);
+        expect(aFileRow.viewOnce, isTrue);
+        expect(aFileRow.localPath, isNull);
+      },
+    );
+  });
+
+  group('ChatService: activity status (typing/recording)', () {
+    test(
+        'sendActivityStatus reaches only the direct peer and surfaces on '
+        'peerActivity', () async {
+      final net = InMemoryNetwork();
+      final a = await ChatNode.create(net, 'A');
+      final b = await ChatNode.create(net, 'B');
+      final c = await ChatNode.create(net, 'C'); // not linked to A directly
+
+      net.link('A', 'B');
+      net.link('B', 'C');
+      await settle();
+
+      final aId = await a.id;
+      final bEvents = <PeerActivityEvent>[];
+      b.chat.peerActivity.listen(bEvents.add);
+      final cEvents = <PeerActivityEvent>[];
+      c.chat.peerActivity.listen(cEvents.add);
+
+      await a.chat.sendActivityStatus(await b.id, PeerActivity.typing);
+      await settle(20);
+
+      expect(bEvents, hasLength(1));
+      expect(bEvents.single.peer, aId);
+      expect(bEvents.single.activity, PeerActivity.typing);
+      // Ephemeral + single-hop only: C (not a direct peer of A) never sees it.
+      expect(cEvents, isEmpty);
+    });
+
+    test(
+        'debounce: same-kind repeats within 2s are suppressed; kind '
+        'changes and stopped always send', () async {
+      final net = InMemoryNetwork();
+      var now = 1000;
+      final a = await ChatNode.create(net, 'A', chatClock: () => now);
+      final b = await ChatNode.create(net, 'B');
+      net.link('A', 'B');
+      await settle();
+
+      final bId = await b.id;
+      final bEvents = <PeerActivityEvent>[];
+      b.chat.peerActivity.listen(bEvents.add);
+
+      now = 1000;
+      await a.chat.sendActivityStatus(bId, PeerActivity.typing); // t0: sends
+      await settle(10);
+      expect(bEvents, hasLength(1));
+
+      now = 1001;
+      await a.chat.sendActivityStatus(
+          bId, PeerActivity.typing); // t0+1s: suppressed (same kind, <2s)
+      await settle(10);
+      expect(bEvents, hasLength(1));
+
+      now = 1001; // t0+1.5s (approximated: still <2s window boundary)
+      await a.chat.sendActivityStatus(
+          bId, PeerActivity.recording); // kind change: always sends
+      await settle(10);
+      expect(bEvents, hasLength(2));
+
+      now = 1001; // t0+1.6s
+      await a.chat.sendActivityStatus(
+          bId, PeerActivity.stopped); // stopped: always sends
+      await settle(10);
+      expect(bEvents, hasLength(3));
+
+      expect(bEvents.map((e) => e.activity).toList(), [
+        PeerActivity.typing,
+        PeerActivity.recording,
+        PeerActivity.stopped,
+      ]);
+    });
+
+    test('shareActivity=false sends nothing', () async {
+      final net = InMemoryNetwork();
+      final a = await ChatNode.create(net, 'A', shareActivity: () => false);
+      final b = await ChatNode.create(net, 'B');
+      net.link('A', 'B');
+      await settle();
+
+      final bEvents = <PeerActivityEvent>[];
+      b.chat.peerActivity.listen(bEvents.add);
+
+      await a.chat.sendActivityStatus(await b.id, PeerActivity.typing);
+      await settle(20);
+
+      expect(bEvents, isEmpty);
+    });
+
+    test('malformed inbound status is ignored: wrong payload length, '
+        'kind > 2, nonzero flags, wrong recipient', () async {
+      final net = InMemoryNetwork();
+      final a = await ChatNode.create(net, 'A');
+      final b = await ChatNode.create(net, 'B');
+      final c = await ChatNode.create(net, 'C');
+      net.link('A', 'B');
+      net.link('A', 'C');
+      await settle();
+
+      final bId = await b.id;
+      final cId = await c.id;
+      final bEvents = <PeerActivityEvent>[];
+      b.chat.peerActivity.listen(bEvents.add);
+
+      // Wrong payload length (2 bytes instead of 1).
+      await a.router.sendPacket(
+        type: PacketType.status,
+        recipient: bId,
+        payload: Uint8List.fromList([1, 2]),
+      );
+      // Kind > 2 (out of PeerActivity range).
+      await a.router.sendPacket(
+        type: PacketType.status,
+        recipient: bId,
+        payload: Uint8List.fromList([3]),
+      );
+      // Nonzero flags.
+      await a.router.sendPacket(
+        type: PacketType.status,
+        recipient: bId,
+        payload: Uint8List.fromList([1]),
+        flags: PacketFlags.encrypted,
+      );
+      // Wrong recipient (addressed to C, not B).
+      await a.router.sendPacket(
+        type: PacketType.status,
+        recipient: cId,
+        payload: Uint8List.fromList([1]),
+      );
+      await settle(20);
+
+      expect(bEvents, isEmpty);
     });
   });
 }

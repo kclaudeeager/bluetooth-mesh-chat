@@ -32,7 +32,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          ...testOverrides(),
+          ...await testOverrides(),
           identityProvider.overrideWith((ref) => neverCompletes.future),
         ],
         child: const App(),
@@ -54,7 +54,7 @@ void main() {
 
       await tester.pumpWidget(
         ProviderScope(
-          overrides: testOverrides(storage: storage),
+          overrides: await testOverrides(storage: storage),
           child: const App(),
         ),
       );
@@ -87,7 +87,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             identityProvider.overrideWith(
               (ref) => Future<Identity>.error(StateError('boom')),
             ),
@@ -112,7 +112,7 @@ void main() {
 
     await tester.pumpWidget(
       ProviderScope(
-        overrides: testOverrides(storage: storage),
+        overrides: await testOverrides(storage: storage),
         child: const App(),
       ),
     );

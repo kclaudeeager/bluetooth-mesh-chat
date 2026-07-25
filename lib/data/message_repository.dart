@@ -227,6 +227,16 @@ class MessageRepository {
         .map((rows) => rows.map((r) => r.readTable(_db.conversations)).toList());
   }
 
+  /// Deletes every message and conversation (the "delete all chats" danger
+  /// action). Files metadata/contacts are deliberately untouched — clearing
+  /// received files is a separate storage action (see FileStorage).
+  Future<void> deleteAllChats() {
+    return _db.transaction(() async {
+      await _db.delete(_db.messages).go();
+      await _db.delete(_db.conversations).go();
+    });
+  }
+
   String _newMessageId() {
     final bytes = randomBytes(16);
     final buf = StringBuffer();

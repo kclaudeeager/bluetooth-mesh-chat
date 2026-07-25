@@ -51,15 +51,60 @@ class FileStorage {
     required String name,
     required Uint8List bytes,
   }) async {
-    final receivedDir = Directory('${baseDir.path}${Platform.pathSeparator}received');
+    final receivedDir = Directory(_receivedDirPath);
     await receivedDir.create(recursive: true);
 
-    final safeName = _sanitize(name);
-    final out = File(
-      '${receivedDir.path}${Platform.pathSeparator}${id}_$safeName',
-    );
+    final out = File(pathFor(id: id, name: name));
     await out.writeAsBytes(bytes, flush: true);
     return out.path;
+  }
+
+  /// The deterministic path a file with [id]/[name] is (or would be)
+  /// written to by [saveBytes] -- `<baseDir>/received/<id>_sanitized-name`
+  /// -- WITHOUT touching disk (no directory creation, no write). Extracted
+  /// out of [saveBytes] as the single source of truth so
+  /// `ViewOnceJanitor.sweep`'s crash-window orphan cleanup (see
+  /// `FileRepository.viewOnceOrphanCandidates`) can reconstruct the exact
+  /// same path a completed-but-unrecorded transfer's bytes would have
+  /// landed at, purely from the `files` row's `id`/`name`, and best-effort
+  /// delete it -- without this ever drifting out of sync with what
+  /// [saveBytes] actually writes.
+  String pathFor({required String id, required String name}) {
+    final safeName = _sanitize(name);
+    return '$_receivedDirPath${Platform.pathSeparator}${id}_$safeName';
+  }
+
+  /// The single source of truth for the `received/` directory's path --
+  /// [save]/[saveBytes] (writes), [receivedBytesUsed], and [clearReceived]
+  /// (reads/deletes) all derive it from here so there is exactly one place
+  /// that knows the on-disk layout.
+  String get _receivedDirPath =>
+      '${baseDir.path}${Platform.pathSeparator}received';
+
+  /// Total bytes currently stored under `received/` (0 if nothing saved).
+  Future<int> receivedBytesUsed() async {
+    final dir = Directory(_receivedDirPath);
+    if (!await dir.exists()) return 0;
+    var total = 0;
+    await for (final entity in dir.list()) {
+      if (entity is File) total += await entity.length();
+    }
+    return total;
+  }
+
+  /// Deletes every saved file under `received/`. Missing dir is a no-op.
+  Future<void> clearReceived() async {
+    final dir = Directory(_receivedDirPath);
+    if (!await dir.exists()) return;
+    await for (final entity in dir.list()) {
+      if (entity is File) {
+        try {
+          await entity.delete();
+        } catch (_) {
+          // Best-effort: a locked/vanished file must not abort the sweep.
+        }
+      }
+    }
   }
 
   /// Strips path separators and `..` segments from [name] so it can never

@@ -1,11 +1,13 @@
 import 'dart:io';
 
+import 'package:bluetooth_chat/app/preferences.dart';
 import 'package:bluetooth_chat/app/providers.dart';
 import 'package:bluetooth_chat/data/app_database.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:riverpod/misc.dart' show Override;
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../support/fake_ble_permissions.dart';
 import '../support/fake_secure_storage.dart';
@@ -30,11 +32,30 @@ import '../support/fake_secure_storage.dart';
 ///   `getApplicationDocumentsDirectory()` isn't available under `flutter
 ///   test`'s host platform -- without this override, EVERY widget test that
 ///   reaches `chatSystemProvider` would throw a `MissingPluginException`.
-List<Override> testOverrides({
+/// - [sharedPreferencesProvider] is overridden with a fresh mock-backed
+///   [SharedPreferences] instance (`SharedPreferences.setMockInitialValues`)
+///   since `App` now watches `themeModeProvider`, which reads it -- without
+///   this override, every widget test that pumps `App`/`RootGate` would hit
+///   `sharedPreferencesProvider`'s throw-by-default. This is the one piece
+///   that requires an actual async instance rather than a plain value, so
+///   `testOverrides()` itself is `Future`-returning; callers `await` it.
+/// - [fileStorageDir], when given, backs [fileStorageDirectoryProvider]
+///   instead of the default throwaway temp directory -- pass one to
+///   pre-seed files under `received/` and inspect them after the widget
+///   acts (see `test/ui/settings_screen_test.dart`). Riverpod 3 forbids
+///   overriding the same provider twice in one container, so callers must
+///   NOT append their own `fileStorageDirectoryProvider` override; this
+///   parameter is the one supported way in. The caller owns the
+///   directory's lifecycle (creation and deletion).
+Future<List<Override>> testOverrides({
   FakeSecureStorage? storage,
   FakeBlePermissions? blePermissions,
-}) {
+  Directory? fileStorageDir,
+}) async {
+  SharedPreferences.setMockInitialValues({});
+  final prefs = await SharedPreferences.getInstance();
   return [
+    sharedPreferencesProvider.overrideWithValue(prefs),
     secureStorageProvider.overrideWithValue(storage ?? FakeSecureStorage()),
     blePermissionsProvider.overrideWithValue(
       blePermissions ?? FakeBlePermissions(),
@@ -45,6 +66,7 @@ List<Override> testOverrides({
       return db;
     }),
     fileStorageDirectoryProvider.overrideWith((ref) async {
+      if (fileStorageDir != null) return fileStorageDir;
       final dir = Directory.systemTemp.createTempSync('bchat_test_files');
       ref.onDispose(() {
         if (dir.existsSync()) dir.deleteSync(recursive: true);

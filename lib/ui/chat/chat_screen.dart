@@ -5,12 +5,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 
+import '../../app/preferences.dart';
 import '../../app/providers.dart';
 import '../../core/identity/device_id.dart';
 import '../../data/app_database.dart' hide Contact;
+import '../../services/chat_service.dart' show PeerActivity;
 import '../../services/voice_recorder.dart';
+import '../media/media_viewer_screen.dart' show ViewerKind, viewerKindFor;
 import 'file_card.dart';
 import 'message_bubble.dart';
+import 'view_once_bubble.dart';
 import 'voice_message_bubble.dart';
 
 /// One conversation's message list + input row.
@@ -94,13 +98,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       if (files.isEmpty) return;
       final picked = files.first;
       final bytes = await picked.readAsBytes();
+      final mime = mimeTypeForFileName(picked.name);
 
       final chatService = await ref.read(chatServiceProvider.future);
       await chatService.sendFileDm(
         to: peerId,
         name: picked.name,
-        mime: mimeTypeForFileName(picked.name),
+        mime: mime,
         bytes: bytes,
+        viewOnce: viewOnceForAttachMime(
+          mime,
+          preferViewOnce: ref.read(viewOnceDefaultProvider),
+        ),
       );
     } catch (_) {
       // Mirrors _send's posture: a failure this early (before any message
@@ -148,6 +157,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         name: 'photo-${DateTime.now().millisecondsSinceEpoch}.jpg',
         mime: 'image/jpeg',
         bytes: bytes,
+        viewOnce: ref.read(viewOnceDefaultProvider),
       );
     } catch (_) {
       // Mirrors _attach's posture: a failure this early (before any message
@@ -185,9 +195,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       },
     );
 
+    final peerId = widget.peerId;
+
     return Scaffold(
       key: const Key('chat-screen'),
-      appBar: AppBar(title: Text(widget.title)),
+      appBar: AppBar(
+        title: peerId == null
+            ? Text(widget.title)
+            : _ChatAppBarTitle(title: widget.title, peerHex: peerId.hex),
+      ),
       body: Column(
         children: [
           Expanded(
@@ -234,18 +250,79 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   }
 }
 
-/// Renders one `kind:'file'` chat message: an `audio/*` file (a voice note
+/// DM app bar title (F4 Task 5): the conversation [title] plus a live
+/// presence/activity subtitle keyed `chat-peer-status` -- `'recording
+/// voice…'` beats `'typing…'` beats `'online'` (in that priority order,
+/// matching how urgent/specific the signal is), and nothing at all
+/// ([SizedBox.shrink]) once the peer is neither active nor known online.
+/// Only ever constructed for a DM ([ChatScreen] passes `peerId!.hex`) --
+/// the Nearby broadcast channel has no single peer to show a status for.
+class _ChatAppBarTitle extends ConsumerWidget {
+  const _ChatAppBarTitle({required this.title, required this.peerHex});
+
+  final String title;
+  final String peerHex;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final activity =
+        ref.watch(peerActivityProvider(peerHex)).value ?? PeerActivity.stopped;
+    final online =
+        ref.watch(onlineContactsProvider).value?.contains(peerHex) ?? false;
+
+    String? status;
+    if (activity == PeerActivity.recording) {
+      status = 'recording voice…';
+    } else if (activity == PeerActivity.typing) {
+      status = 'typing…';
+    } else if (online) {
+      status = 'online';
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(title),
+        status == null
+            ? const SizedBox.shrink()
+            : Text(
+                status,
+                key: const Key('chat-peer-status'),
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+      ],
+    );
+  }
+}
+
+/// Renders one `kind:'file'` chat message: a view-once file (F5 -- see
+/// [ViewOnceBubble]) as a [ViewOnceBubble], an `audio/*` file (a voice note
 /// -- see the P3 Task 6 brief) as a [VoiceMessageBubble], anything else as
 /// the existing [FileCard].
 ///
-/// The mime lives on the `files` row, not the `Message` itself, so this
-/// watches `fileTransferProgressProvider(fileId)` just to read `mime` and
-/// pick the right child -- [FileCard]/[VoiceMessageBubble] each watch the
-/// same (family-cached, so this isn't a second subscription) provider again
-/// for their own rendering. Before any row exists yet (e.g. the brief
-/// instant between `sendFileDm` creating the message and the transfer's
-/// first progress event landing), this falls back to [FileCard] -- the same
-/// "no row yet" placeholder it already shows for a non-audio file.
+/// The mime/`viewOnce`/`state`/`viewedAt` all live on the `files` row, not
+/// the `Message` itself, so this watches `fileTransferProgressProvider(
+/// fileId)` just to read them and pick the right child -- [FileCard]/
+/// [VoiceMessageBubble]/[ViewOnceBubble] each watch (or, for
+/// [ViewOnceBubble], are simply handed) the same (family-cached, so this
+/// isn't a second subscription) row again for their own rendering. Before
+/// any row exists yet (e.g. the brief instant between `sendFileDm` creating
+/// the message and the transfer's first progress event landing), this
+/// falls back to [FileCard] -- the same "no row yet" placeholder it already
+/// shows for a non-audio file.
+///
+/// ## View-once dispatch (F5 Task 6)
+///
+/// `row.viewOnce == true` wins over the audio/FileCard split for ANY
+/// mime -- a view-once voice note still renders as [ViewOnceBubble], never
+/// [VoiceMessageBubble] (view-once files never get a preview of any kind).
+/// But it only takes over once `row.state == 'complete'` OR
+/// `row.viewedAt != null`: while a view-once file is still
+/// offering/accepted/transferring, this falls through to the ordinary
+/// [FileCard]/[VoiceMessageBubble] progress rendering (which never shows a
+/// thumbnail for an incomplete file anyway), so in-flight progress keeps
+/// working without [ViewOnceBubble] having to duplicate it.
 class _FileMessage extends ConsumerWidget {
   const _FileMessage({required this.message, required this.isMine});
 
@@ -259,7 +336,14 @@ class _FileMessage extends ConsumerWidget {
         ? const AsyncValue<FileRow?>.data(null)
         : ref.watch(fileTransferProgressProvider(fileId));
 
-    final mime = rowAsync.value?.mime;
+    final row = rowAsync.value;
+    if (row != null &&
+        row.viewOnce &&
+        (row.state == 'complete' || row.viewedAt != null)) {
+      return ViewOnceBubble(message: message, isMine: isMine, row: row);
+    }
+
+    final mime = row?.mime;
     if (mime != null && mime.startsWith('audio/')) {
       return VoiceMessageBubble(message: message, isMine: isMine);
     }
@@ -305,6 +389,16 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
   Duration _elapsed = Duration.zero;
   Timer? _timer;
 
+  /// Idle-stop timer for the composer's typing signal (F4 Task 5): armed/
+  /// reset on every non-empty [_onComposerChanged], and fires `stopped`
+  /// after 4s of no further keystrokes. Cancelled (never fired) in
+  /// [dispose] -- deliberately NOT sent from dispose itself, an attack
+  /// finding: a widget torn down mid-typing must rely on
+  /// `peerActivityProvider`'s own server-side auto-expiry to clear a stale
+  /// "typing…" for the peer, rather than this widget racing a `ref` use
+  /// against its own unmount.
+  Timer? _typingIdleTimer;
+
   /// `true` once [dispose] has run. Checked (instead of relying solely on
   /// `mounted`) across the awaits in [_startRecording] so a widget disposed
   /// while `hasPermission()`/`start()` are in flight reliably tears down
@@ -319,15 +413,81 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
   /// mic keeps recording indefinitely with nothing left able to stop it.
   VoiceRecorder? _activeRecorder;
 
+  /// A finished recording awaiting the user's send/discard decision (the
+  /// preview state). Non-null exactly while the preview row is shown.
+  RecordedVoice? _pendingVoice;
+
+  /// The recorded length of [_pendingVoice], captured from the elapsed
+  /// timer at stop time (rounded to whole seconds, matching the recording
+  /// UI; the receiver probes the real file and may show a slightly
+  /// different total).
+  Duration _pendingDuration = Duration.zero;
+
+  /// Recorder that produced [_pendingVoice], kept for temp-file cleanup if
+  /// the widget is disposed while the preview is showing (same "don't read
+  /// ref during dispose" reasoning as [_activeRecorder]).
+  VoiceRecorder? _activeRecorderForCleanup;
+
   @override
   void dispose() {
     _timer?.cancel();
+    _typingIdleTimer?.cancel();
     _disposed = true;
     final recorder = _activeRecorder;
     if (_recording && recorder != null) {
       unawaited(recorder.cancel());
     }
+    final pending = _pendingVoice;
+    if (pending != null && _activeRecorderForCleanup != null) {
+      unawaited(_activeRecorderForCleanup!.deleteFile(pending.path));
+    }
     super.dispose();
+  }
+
+  /// Drives the composer's live typing signal (F4 Task 5): DM-only (there
+  /// is no single peer to signal on the Nearby broadcast channel), sends
+  /// `typing` on every keystroke that leaves the field non-empty and
+  /// (re)arms a 4s idle timer that sends `stopped` if nothing further is
+  /// typed; sends `stopped` immediately when the user clears the field by
+  /// hand. [TextField.onChanged] only fires for user-initiated edits, not
+  /// for the controller being cleared programmatically after a send -- see
+  /// [_handleSend] for that case.
+  void _onComposerChanged(String text) {
+    final peerId = widget.peerId;
+    if (peerId == null) return;
+
+    final send = ref.read(sendTypingSignalProvider);
+    _typingIdleTimer?.cancel();
+    _typingIdleTimer = null;
+
+    if (text.isEmpty) {
+      unawaited(send(peerId, PeerActivity.stopped));
+      return;
+    }
+
+    unawaited(send(peerId, PeerActivity.typing));
+    _typingIdleTimer = Timer(const Duration(seconds: 4), () {
+      if (!mounted) return;
+      unawaited(ref.read(sendTypingSignalProvider)(peerId, PeerActivity.stopped));
+    });
+  }
+
+  /// Wraps [widget.onSend] (see [_ChatScreenState._send]) with the
+  /// composer's own `stopped` signal (F4 Task 5): a send always ends
+  /// whatever typing was in flight, and `_ChatScreenState._send` clearing
+  /// the controller programmatically does NOT itself trigger
+  /// [_onComposerChanged] ([TextField.onChanged] only fires for
+  /// user-initiated edits), so this is the one place that case is covered.
+  /// Cancels any pending idle timer first so it can't fire a redundant
+  /// `stopped` afterwards.
+  void _handleSend() {
+    final peerId = widget.peerId;
+    if (peerId != null) {
+      _typingIdleTimer?.cancel();
+      _typingIdleTimer = null;
+      unawaited(ref.read(sendTypingSignalProvider)(peerId, PeerActivity.stopped));
+    }
+    widget.onSend();
   }
 
   Future<void> _startRecording() async {
@@ -359,6 +519,7 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
       return;
     }
     _activeRecorder = recorder;
+    unawaited(ref.read(sendTypingSignalProvider)(peerId, PeerActivity.recording));
     setState(() {
       _recording = true;
       _elapsed = Duration.zero;
@@ -366,38 +527,95 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       setState(() => _elapsed += const Duration(seconds: 1));
+      // Refresh the peer's "recording voice…" indicator. Unlike the composer
+      // (whose keystrokes re-send `typing` and keep refreshing the receiver's
+      // expiry), the recorder has no other refresh driver, so a voice note
+      // longer than peerActivityProvider's expiry window would otherwise make
+      // the indicator wink out mid-recording. The service-side debounce
+      // rate-limits this tick to ~one packet per window.
+      unawaited(
+        ref.read(sendTypingSignalProvider)(peerId, PeerActivity.recording),
+      );
     });
   }
 
-  Future<void> _stopAndSend() async {
+  Future<void> _stopToPreview() async {
     final peerId = widget.peerId;
+    if (peerId != null) {
+      unawaited(ref.read(sendTypingSignalProvider)(peerId, PeerActivity.stopped));
+    }
     _timer?.cancel();
     _timer = null;
 
     final recorder = ref.read(voiceRecorderProvider);
-    final bytes = await recorder.stop();
+    final recorded = await recorder.stop();
     _activeRecorder = null;
-    if (mounted) setState(() => _recording = false);
-    if (peerId == null || bytes == null) return;
+    if (!mounted) {
+      // Disposed while stop() was in flight: nothing will ever show the
+      // preview, so don't leak the kept temp file.
+      if (recorded != null) unawaited(recorder.deleteFile(recorded.path));
+      return;
+    }
+    if (recorded == null) {
+      setState(() => _recording = false);
+      return;
+    }
+    _activeRecorderForCleanup = recorder;
+    setState(() {
+      _recording = false;
+      _pendingVoice = recorded;
+      _pendingDuration = _elapsed;
+    });
+  }
 
+  Future<void> _sendPendingVoice() async {
+    final peerId = widget.peerId;
+    final pending = _pendingVoice;
+    if (peerId == null || pending == null) return;
+
+    final recorder = ref.read(voiceRecorderProvider);
+    setState(() => _pendingVoice = null);
     try {
       final chatService = await ref.read(chatServiceProvider.future);
       await chatService.sendFileDm(
         to: peerId,
         name: 'voice-${DateTime.now().millisecondsSinceEpoch}.m4a',
         mime: 'audio/mp4',
-        bytes: bytes,
+        bytes: pending.bytes,
+        durationMs: _pendingDuration.inMilliseconds,
+        viewOnce: ref.read(viewOnceDefaultProvider),
       );
     } catch (_) {
       // Mirrors _ChatScreenState._attach's posture: a failure dispatching
       // the send has no persisted row to show a status on if it happens
       // before sendFileDm's own message row is created; a failure inside
-      // sendFileDm itself still leaves a message row the (voice) file
-      // card's failed state will reflect.
+      // sendFileDm itself still leaves a message row the voice bubble's
+      // failed state will reflect.
+    } finally {
+      unawaited(recorder.deleteFile(pending.path));
+      _activeRecorderForCleanup = null;
     }
   }
 
+  Future<void> _discardPendingVoice() async {
+    final pending = _pendingVoice;
+    if (pending == null) return;
+    final recorder = ref.read(voiceRecorderProvider);
+    final player = ref.read(voicePlayerProvider);
+    setState(() => _pendingVoice = null);
+    // Stop preview playback if this very file is what's playing.
+    if (player.currentPath == pending.path) {
+      unawaited(player.stop());
+    }
+    unawaited(recorder.deleteFile(pending.path));
+    _activeRecorderForCleanup = null;
+  }
+
   Future<void> _cancelRecording() async {
+    final peerId = widget.peerId;
+    if (peerId != null) {
+      unawaited(ref.read(sendTypingSignalProvider)(peerId, PeerActivity.stopped));
+    }
     _timer?.cancel();
     _timer = null;
     final recorder = ref.read(voiceRecorderProvider);
@@ -430,8 +648,70 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
               ),
               IconButton(
                 key: const Key('chat-recording-stop-button'),
-                onPressed: _stopAndSend,
+                onPressed: _stopToPreview,
                 icon: const Icon(Icons.stop_circle),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final pending = _pendingVoice;
+    if (pending != null) {
+      final player = ref.watch(voicePlayerProvider);
+      return SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+          child: Row(
+            key: const Key('chat-voice-preview'),
+            children: [
+              IconButton(
+                key: const Key('chat-voice-preview-discard'),
+                onPressed: _discardPendingVoice,
+                icon: const Icon(Icons.delete_outline),
+              ),
+              StreamBuilder<bool>(
+                stream: player.playingStream,
+                initialData: false,
+                builder: (context, snap) {
+                  final isPlaying = player.currentPath == pending.path &&
+                      (snap.data ?? false);
+                  return IconButton(
+                    key: const Key('chat-voice-preview-play'),
+                    onPressed: () async {
+                      try {
+                        if (isPlaying) {
+                          await player.pause();
+                        } else {
+                          await player.play(pending.path);
+                        }
+                      } catch (_) {
+                        // e.g. temp file vanished -- the discard/send
+                        // buttons remain usable either way.
+                      }
+                    },
+                    icon: Icon(
+                      isPlaying
+                          ? Icons.pause_circle_filled
+                          : Icons.play_circle_fill,
+                    ),
+                  );
+                },
+              ),
+              Expanded(
+                child: Center(
+                  child: Text(
+                    _formatElapsed(_pendingDuration),
+                    key: const Key('chat-voice-preview-duration'),
+                  ),
+                ),
+              ),
+              IconButton(
+                key: const Key('chat-voice-preview-send'),
+                onPressed: _sendPendingVoice,
+                icon: const Icon(Icons.send),
               ),
             ],
           ),
@@ -468,7 +748,8 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
                 key: const Key('chat-input-field'),
                 controller: widget.controller,
                 textInputAction: TextInputAction.send,
-                onSubmitted: (_) => widget.onSend(),
+                onChanged: _onComposerChanged,
+                onSubmitted: (_) => _handleSend(),
                 decoration: const InputDecoration(
                   hintText: 'Message',
                   isDense: true,
@@ -485,7 +766,7 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
             const SizedBox(width: 8),
             IconButton(
               key: const Key('chat-send-button'),
-              onPressed: widget.sending ? null : widget.onSend,
+              onPressed: widget.sending ? null : _handleSend,
               icon: widget.sending
                   ? const SizedBox(
                       width: 20,
@@ -537,6 +818,27 @@ class _ChatErrorState extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Whether a document/media attachment picked via [_ChatScreenState._attach]
+/// should default to view-once, given the F3 preference [preferViewOnce]
+/// (`viewOnceDefaultProvider`, read by the caller).
+///
+/// Camera photos and recorded voice notes ([_ChatScreenState._capturePhoto],
+/// [_ChatScreenState._sendPendingVoice]) are unconditionally media, so they
+/// apply [preferViewOnce] directly with no gating. An arbitrary file picked
+/// via [_ChatScreenState._attach], however, may be a plain document (a
+/// `.zip`, a spreadsheet, ...) that the app has no "burn-on-view" surface
+/// for -- [ViewOnceBubble] only ever renders in place of a viewable/playable
+/// media card. So [mime] only qualifies when it's something the composer can
+/// already preview in place (`viewerKindFor(mime) != .unsupported` --
+/// image/video/pdf) or is audio (`audio/*`, covering an audio file picked as
+/// an attachment rather than recorded); anything else -- plain documents --
+/// is never auto-view-once even when [preferViewOnce] is on.
+bool viewOnceForAttachMime(String mime, {required bool preferViewOnce}) {
+  if (!preferViewOnce) return false;
+  return viewerKindFor(mime) != ViewerKind.unsupported ||
+      mime.startsWith('audio/');
 }
 
 /// Best-effort MIME type from [fileName]'s extension (case-insensitive),

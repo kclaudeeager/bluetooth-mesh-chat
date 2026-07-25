@@ -51,8 +51,10 @@ import '../data/drift_forward_queue.dart';
 import '../data/file_repository.dart';
 import '../data/file_storage.dart';
 import '../data/message_repository.dart';
+import '../data/view_once_janitor.dart';
 import '../services/chat_service.dart';
 import '../services/identity_store.dart';
+import '../services/media_saver.dart';
 import '../services/permissions.dart';
 import '../services/voice_player.dart';
 import '../services/voice_recorder.dart';
@@ -61,6 +63,7 @@ import '../transport/ble/ble_transport.dart';
 import '../web_share/network_address.dart';
 import '../web_share/web_share_service.dart';
 import 'null_transport.dart';
+import 'preferences.dart';
 
 /// Disables Riverpod's built-in automatic retry-with-backoff for every
 /// async provider in this file.
@@ -299,6 +302,10 @@ final voicePlayerProvider = Provider<VoicePlayer>((ref) {
   return player;
 });
 
+/// Saves media files to the OS photo library (see [MediaSaver]). Widget
+/// tests override this with `FakeMediaSaver`.
+final mediaSaverProvider = Provider<MediaSaver>((ref) => GalMediaSaver());
+
 /// The injectable LAN/hotspot IPv4 address detector (see `lib/web_share/
 /// network_address.dart`) backing the "Share to anyone" (Wi-Fi + QR) flow.
 ///
@@ -349,6 +356,7 @@ class ChatSystem {
   final MessageRepository messageRepository;
   final ChatService chatService;
   final FileRepository fileRepository;
+  final FileStorage fileStorage;
   final FileTransferService fileTransfer;
 
   /// Whether the underlying transport's `start()` actually came up (Phase
@@ -372,6 +380,7 @@ class ChatSystem {
     required this.messageRepository,
     required this.chatService,
     required this.fileRepository,
+    required this.fileStorage,
     required this.fileTransfer,
     required this.transportAvailable,
   });
@@ -557,6 +566,14 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
   final fileRepository = FileRepository(db);
   final fileStorageDir = await ref.watch(fileStorageDirectoryProvider.future);
   final fileStorage = FileStorage(fileStorageDir);
+
+  // F5-T4: crash-recovery sweep for view-once files -- catches any cleanup
+  // a previous run's crash interrupted (a viewed-but-not-yet-deleted file,
+  // or a completed transfer whose localPath/viewedAt were never recorded).
+  // Fire-and-forget: must not delay the rest of composition on disk I/O,
+  // and a clean system does no work anyway. See ViewOnceJanitor's doc.
+  unawaited(ViewOnceJanitor(fileRepository, fileStorage).sweep());
+
   final fileTransfer = FileTransferService(
     identity: identity,
     router: router,
@@ -606,8 +623,9 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
   // be cancelled on dispose — matching ChatService's own subscription
   // management (chat_service.dart) rather than leaving a listener dangling on
   // the broadcast controller.
-  final fileEventsSub =
-      fileTransfer.events.listen((p) => unawaited(fileRepository.upsert(p)));
+  final fileEventsSub = fileTransfer.events.listen(
+    (p) => unawaited(fileRepository.upsert(p)),
+  );
   await fileTransfer.start();
 
   final chatService = ChatService(
@@ -618,6 +636,13 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
     fileTransfer: fileTransfer,
     fileRepository: fileRepository,
     fileStorage: fileStorage,
+    // F4: gates `sendActivityStatus` behind the persisted "share typing
+    // status" preference. `ref.read` here is deliberate -- it is evaluated
+    // fresh, against the container, on every call (not captured once at
+    // construction time), so a mid-session toggle of the preference takes
+    // effect immediately, and the choice survives process death because
+    // the preference itself is persisted (see typingIndicatorsEnabledProvider).
+    shareActivity: () => ref.read(typingIndicatorsEnabledProvider),
   );
   await chatService.start();
 
@@ -636,6 +661,7 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
     messageRepository: messageRepository,
     chatService: chatService,
     fileRepository: fileRepository,
+    fileStorage: fileStorage,
     fileTransfer: fileTransfer,
     transportAvailable: transport.isAvailable,
   );
@@ -669,14 +695,14 @@ final contactStoreProvider = FutureProvider<ContactStore>(
 /// of a crash.
 final contactVerificationProvider =
     StreamProvider.family<ContactVerification?, DeviceId>((ref, id) async* {
-  final system = await ref.watch(chatSystemProvider.future);
-  final store = system.contactStore;
-  if (store is! DriftContactStore) {
-    yield null;
-    return;
-  }
-  yield* store.watchVerification(id);
-}, retry: _noRetry);
+      final system = await ref.watch(chatSystemProvider.future);
+      final store = system.contactStore;
+      if (store is! DriftContactStore) {
+        yield null;
+        return;
+      }
+      yield* store.watchVerification(id);
+    }, retry: _noRetry);
 
 /// Convenience projection of [chatSystemProvider] for UI code that only
 /// needs the forward queue.
@@ -714,6 +740,22 @@ final fileRepositoryProvider = FutureProvider<FileRepository>(
   retry: _noRetry,
 );
 
+/// A [ViewOnceJanitor] built from the same [FileRepository]/[FileStorage]
+/// instances [chatSystemProvider] wires up (mirrors [fileRepositoryProvider]
+/// -- a thin projection, not a second composition). The composition root
+/// itself already runs [ViewOnceJanitor.sweep] once at startup (see
+/// [chatSystemProvider]); this provider exists so the view-once viewer UI
+/// (Task 6) can call [ViewOnceJanitor.consume] after a file is burned and
+/// viewed, without reconstructing the janitor or reaching into
+/// [ChatSystem]'s fields itself.
+final viewOnceJanitorProvider = FutureProvider<ViewOnceJanitor>(
+  (ref) async {
+    final system = await ref.watch(chatSystemProvider.future);
+    return ViewOnceJanitor(system.fileRepository, system.fileStorage);
+  },
+  retry: _noRetry,
+);
+
 /// Reactive per-file progress/state view (for a file card in a chat
 /// bubble), keyed by the same hex file id [FileRepository.hexOf] produces
 /// (and [FileRepository.upsert]/`setLocalPath` key rows by). Waits for
@@ -722,11 +764,34 @@ final fileRepositoryProvider = FutureProvider<FileRepository>(
 /// transfer started/received yet), then the latest persisted [FileRow] on
 /// every change (including once `localPath` is set after a receive
 /// completes).
-final fileTransferProgressProvider =
-    StreamProvider.family<FileRow?, String>((ref, id) async* {
+final fileTransferProgressProvider = StreamProvider.family<FileRow?, String>((
+  ref,
+  id,
+) async* {
   final repo = await ref.watch(fileRepositoryProvider.future);
   yield* repo.watchById(id);
 }, retry: _noRetry);
+
+/// One-shot duration back-fill for an audio file that predates (or, for an
+/// incoming transfer, never had) a persisted `durationMs`: probes the saved
+/// file via [VoicePlayer.probeDuration] and persists the result through
+/// [FileRepository.setDurationMs], which the row-watching
+/// [fileTransferProgressProvider] then re-emits. Family-cached per
+/// (fileId, path), so concurrent bubble rebuilds share a single in-flight
+/// probe instead of stampeding the decoder.
+final voiceDurationProbeProvider =
+    FutureProvider.family<int?, ({String fileId, String path})>((
+      ref,
+      args,
+    ) async {
+      final duration = await ref
+          .watch(voicePlayerProvider)
+          .probeDuration(args.path);
+      if (duration == null) return null;
+      final repo = await ref.watch(fileRepositoryProvider.future);
+      await repo.setDurationMs(args.fileId, duration.inMilliseconds);
+      return duration.inMilliseconds;
+    });
 
 /// Convenience projection of [chatSystemProvider] for UI code that wants to
 /// show a non-fatal "Bluetooth unavailable — turn it on to connect"
@@ -735,7 +800,8 @@ final fileTransferProgressProvider =
 /// [_ResilientTransport] for why a failed `start()` doesn't already surface
 /// as an `AsyncError` here.
 final bluetoothAvailableProvider = FutureProvider<bool>(
-  (ref) async => (await ref.watch(chatSystemProvider.future)).transportAvailable,
+  (ref) async =>
+      (await ref.watch(chatSystemProvider.future)).transportAvailable,
   retry: _noRetry,
 );
 
@@ -825,3 +891,163 @@ final nearbyStateProvider = StreamProvider<NearbyState>((ref) async* {
   yield snapshot();
   yield* transport.peerEvents.map((_) => snapshot());
 }, retry: _noRetry);
+
+/// The set of hex [DeviceId]s currently reachable over a live direct mesh
+/// link (F4) -- i.e. `router.directPeers.values.map((d) => d.hex).toSet()`,
+/// reactively. Backs the "online" indicator (chat app bar subtitle, the
+/// chats-list green dot).
+///
+/// Mirrors [nearbyStateProvider]'s pattern: awaits [chatSystemProvider]'s
+/// `.future` first (so `system.router`/[transportProvider] are always the
+/// fully-wired, currently-live instances), samples once immediately, then
+/// re-samples on every subsequent trigger. Unlike [nearbyStateProvider] --
+/// which only needs to react to `transport.peerEvents` (a raw link
+/// connect/disconnect) -- this also needs `router.peerConnected` (which
+/// fires only once an ANNOUNCE round-trip has actually *bound* a `PeerId`
+/// to a `DeviceId` in `directPeers`, per [MeshRouter.peerConnected]'s doc):
+/// `peerEvents` alone would under-report (a link can be physically
+/// connected before its owning `DeviceId` is known), and `peerConnected`
+/// alone would under-report a *disconnect* (only `peerEvents`' raw
+/// connected:false clears `directPeers` on the router side). Combining both
+/// is what actually keeps this set eventually consistent in both
+/// directions.
+///
+/// `async*`'s `yield*` can only ever drain one source [Stream], so
+/// combining two independent streams needs a small manually-managed fan-in:
+/// a broadcast-free [StreamController] fed by two subscriptions, one per
+/// source. Both subscriptions (and the controller) are torn down via
+/// [Ref.onDispose] -- registered before either subscription is created, so
+/// there is no window in which an event could be delivered without a
+/// matching teardown path already wired up -- when this provider itself is
+/// disposed (Riverpod stops listening, e.g. the last UI watcher unmounts).
+final onlineContactsProvider = StreamProvider<Set<String>>((ref) async* {
+  final system = await ref.watch(chatSystemProvider.future);
+  final transport = ref.watch(transportProvider);
+
+  Set<String> snapshot() =>
+      system.router.directPeers.values.map((d) => d.hex).toSet();
+
+  final controller = StreamController<Set<String>>();
+  final subs = <StreamSubscription<Object?>>[];
+  ref.onDispose(() {
+    for (final sub in subs) {
+      unawaited(sub.cancel());
+    }
+    unawaited(controller.close());
+  });
+  subs
+    ..add(transport.peerEvents.listen((_) => controller.add(snapshot())))
+    ..add(
+      system.router.peerConnected.listen((_) => controller.add(snapshot())),
+    );
+
+  yield snapshot();
+  yield* controller.stream;
+}, retry: _noRetry);
+
+/// How long a non-`stopped` [PeerActivity] (typing/recording) auto-expires
+/// to [PeerActivity.stopped] on [peerActivityProvider] after no further
+/// activity arrives from that peer.
+///
+/// The production default is 6 seconds. Exposed as its own overridable
+/// [Provider] -- rather than a constant baked directly into
+/// [peerActivityProvider] -- purely so tests can shrink it to a few
+/// milliseconds and observe the expiry deterministically without a real 6s
+/// wait; same rationale as [startTimeoutProvider] (see its doc).
+final peerActivityExpiryProvider = Provider<Duration>((ref) {
+  return const Duration(seconds: 6);
+});
+
+/// Reactive per-peer typing/recording indicator (F4), keyed by the peer's
+/// hex [DeviceId]. Filters [ChatService.peerActivity] (every peer's
+/// ephemeral status events, mixed together) down to just [peerHex], and
+/// layers on client-side auto-expiry: any non-`stopped` activity that isn't
+/// followed by another event from the same peer within
+/// [peerActivityExpiryProvider] is treated as abandoned (the sender's app
+/// backgrounded, crashed, or walked out of range without ever sending its
+/// own `stopped`) and synthesized to [PeerActivity.stopped] locally, so a
+/// stale "typing…" can never linger on screen forever.
+///
+/// Starts at [PeerActivity.stopped] (no activity known yet) rather than
+/// leaving the `AsyncValue` in its `loading` state indefinitely once
+/// [chatServiceProvider] resolves -- there is always a well-defined current
+/// activity to show.
+///
+/// ## Attack findings this encodes
+///
+/// - `await ref.watch(chatServiceProvider.future)`, never
+///   `ref.read`/captured: this provider MUST rebuild -- tearing down its old
+///   subscription/timer and re-subscribing to the new instance -- whenever
+///   `chatServiceProvider` resolves a *different* [ChatService] (e.g. an
+///   identity reset invalidates [chatSystemProvider] and the whole graph is
+///   rebuilt underneath it). A captured, stale [ChatService] would keep this
+///   provider listening to a `ChatService` that has already been `stop()`'d
+///   (its `peerActivity` controller closed) -- silently frozen, never
+///   updating again.
+/// - The [Ref.onDispose] that cancels the expiry [Timer] and the
+///   subscription is registered BEFORE `chatService.peerActivity.listen` is
+///   called, so there is no window in which disposal could race a delivered
+///   event without a teardown path already wired up.
+final peerActivityProvider = StreamProvider.family<PeerActivity, String>((
+  ref,
+  peerHex,
+) async* {
+  final chatService = await ref.watch(chatServiceProvider.future);
+  final expiry = ref.watch(peerActivityExpiryProvider);
+
+  final controller = StreamController<PeerActivity>();
+  Timer? expiryTimer;
+  StreamSubscription<PeerActivityEvent>? sub;
+
+  ref.onDispose(() {
+    expiryTimer?.cancel();
+    unawaited(sub?.cancel());
+    unawaited(controller.close());
+  });
+
+  sub = chatService.peerActivity
+      .where((event) => event.peer.hex == peerHex)
+      .listen((event) {
+        expiryTimer?.cancel();
+        controller.add(event.activity);
+        if (event.activity != PeerActivity.stopped) {
+          expiryTimer = Timer(expiry, () {
+            controller.add(PeerActivity.stopped);
+          });
+        }
+      });
+
+  yield PeerActivity.stopped;
+  yield* controller.stream;
+}, retry: _noRetry);
+
+/// The UI's single entry point for sending an ephemeral typing/recording
+/// signal (F4): returns a closure over [DeviceId] + [PeerActivity] rather
+/// than exposing [ChatService.sendActivityStatus] directly, so call sites
+/// (the composer, the voice recorder) don't need to know how to resolve a
+/// [ChatService] themselves.
+///
+/// The returned closure resolves `chatServiceProvider.future` FRESH on
+/// every call (`ref.read`, not a captured instance) -- deliberately: this
+/// [Provider] itself is only built once and its closure is long-lived (a
+/// widget may hold onto it across many keystrokes), so if it captured a
+/// single [ChatService] up front, an identity reset that rebuilds
+/// [chatSystemProvider] partway through the widget's lifetime would leave
+/// every subsequent call silently talking to a torn-down instance.
+final sendTypingSignalProvider =
+    Provider<Future<void> Function(DeviceId, PeerActivity)>((ref) {
+      return (to, activity) async {
+        // Fire-and-forget, ephemeral: callers use `unawaited(...)`, so guard
+        // the whole body — if chatServiceProvider is transiently in an error
+        // state, an unguarded rejection would surface as an unhandled zone
+        // error. Silently dropping a typing/recording signal is the correct,
+        // best-effort behavior (matches ChatService.sendActivityStatus and
+        // MeshRouter.sendDirectEphemeral, which already swallow send errors).
+        try {
+          final chatService = await ref.read(chatServiceProvider.future);
+          await chatService.sendActivityStatus(to, activity);
+        } catch (_) {
+          // Ephemeral indicator — drop on any failure.
+        }
+      };
+    });

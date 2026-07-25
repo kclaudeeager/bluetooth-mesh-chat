@@ -30,7 +30,7 @@ void main() {
   }) async {
     await tester.pumpWidget(
       ProviderScope(
-        overrides: testOverrides(),
+        overrides: await testOverrides(),
         child: MaterialApp(
           home: ScanVerifyScreen(scannerBuilder: scannerBuilder),
         ),
@@ -79,7 +79,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             contactStoreProvider.overrideWith((ref) async => store),
           ],
           child: MaterialApp(
@@ -134,7 +134,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             contactStoreProvider.overrideWith((ref) async => store),
           ],
           child: MaterialApp(
@@ -181,7 +181,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             contactStoreProvider.overrideWith((ref) async => store),
           ],
           child: MaterialApp(
@@ -233,7 +233,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            ...testOverrides(),
+            ...await testOverrides(),
             contactStoreProvider.overrideWith((ref) async => store),
           ],
           child: MaterialApp(

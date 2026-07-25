@@ -126,6 +126,96 @@ void main() {
       bytes[59] = 0x28; // invalid continuation byte
       expect(() => decodeOffer(bytes), throwsA(isA<PacketFormatException>()));
     });
+
+    test(
+        'golden vector: a non-view-once offer encodes byte-identical to the '
+        'pre-flags-byte wire format', () {
+      final offer = FileOffer(
+        fileId: _fileId(9),
+        name: 'a.txt',
+        mime: 'text/plain',
+        size: 1000,
+        sha256: Uint8List.fromList(List.generate(32, (i) => i + 1)),
+      );
+      // Hardcoded expected bytes, captured from the codec before the
+      // optional trailing flags byte was introduced. No trailing byte:
+      // length stays 75 (mimeEnd), pinning wire compat for the common case.
+      const expected = <int>[
+        9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, //
+        232, 3, 0, 0, 0, 0, 0, 0, //
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, //
+        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, //
+        5, 0, 97, 46, 116, 120, 116, //
+        10, 0, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, //
+      ];
+      final encoded = encodeOffer(offer);
+      expect(encoded, expected);
+      expect(encoded.length, 75);
+      expect(offer.viewOnce, isFalse);
+
+      final decoded = decodeOffer(encoded);
+      expect(decoded.viewOnce, isFalse);
+    });
+
+    test('view-once offer round-trips with viewOnce == true and an extra '
+        'trailing flags byte', () {
+      final offer = FileOffer(
+        fileId: _fileId(9),
+        name: 'a.txt',
+        mime: 'text/plain',
+        size: 1000,
+        sha256: Uint8List.fromList(List.generate(32, (i) => i + 1)),
+        viewOnce: true,
+      );
+      final encoded = encodeOffer(offer);
+      expect(encoded.length, 76); // 75 + 1 flags byte
+      expect(encoded.last, FileOfferFlags.viewOnce);
+
+      final decoded = decodeOffer(encoded);
+      expect(decoded.viewOnce, isTrue);
+      expect(decoded.fileId, offer.fileId);
+      expect(decoded.name, offer.name);
+      expect(decoded.mime, offer.mime);
+      expect(decoded.size, offer.size);
+      expect(decoded.sha256, offer.sha256);
+    });
+
+    test('decode still throws on truncated/overlong input with a flags '
+        'byte present', () {
+      final full = encodeOffer(FileOffer(
+        fileId: _fileId(4),
+        name: 'hello.txt',
+        mime: 'text/plain',
+        size: 42,
+        sha256: Uint8List(32),
+        viewOnce: true,
+      ));
+      expect(full.length, 80); // 58 fixed + 9 name + 2 mimeLen + 10 mime + 1 flags
+      // Truncated: missing the flags byte entirely is fine (mimeEnd exact,
+      // decodes as viewOnce=false) but one byte short of that is not.
+      expect(() => decodeOffer(full.sublist(0, full.length - 2)),
+          throwsA(isA<PacketFormatException>()));
+      // Overlong: mimeEnd + 2 (two extra trailing bytes) still throws.
+      final overlong = Uint8List(full.length + 1)..setRange(0, full.length, full);
+      expect(() => decodeOffer(overlong), throwsA(isA<PacketFormatException>()));
+    });
+
+    test('unknown flag bit decodes with viewOnce == false and does not '
+        'throw', () {
+      final full = encodeOffer(FileOffer(
+        fileId: _fileId(9),
+        name: 'a.txt',
+        mime: 'text/plain',
+        size: 1000,
+        sha256: Uint8List.fromList(List.generate(32, (i) => i + 1)),
+      ));
+      // full has no flags byte (viewOnce=false); append an unknown bit.
+      final withUnknownFlag = Uint8List(full.length + 1)
+        ..setRange(0, full.length, full);
+      withUnknownFlag[full.length] = 0x02;
+      final decoded = decodeOffer(withUnknownFlag);
+      expect(decoded.viewOnce, isFalse);
+    });
   });
 
   group('FILE_ACCEPT', () {

@@ -20,10 +20,15 @@ class FakeVoiceRecorder implements VoiceRecorder {
   /// The bytes [stop] resolves to (the "recorded" audio).
   Uint8List? stopBytes;
 
+  /// The temp-file path [stop]'s [RecordedVoice] carries.
+  String stopPath = 'fake/voice.m4a';
+
   int hasPermissionCallCount = 0;
   int startCallCount = 0;
   int stopCallCount = 0;
   int cancelCallCount = 0;
+  int deleteFileCallCount = 0;
+  String? lastDeletedPath;
   bool _isRecording = false;
 
   /// If set, [start] awaits this before completing -- lets a test hold
@@ -46,10 +51,18 @@ class FakeVoiceRecorder implements VoiceRecorder {
   }
 
   @override
-  Future<Uint8List?> stop() async {
+  Future<RecordedVoice?> stop() async {
     stopCallCount++;
     _isRecording = false;
-    return stopBytes;
+    final bytes = stopBytes;
+    if (bytes == null) return null;
+    return RecordedVoice(bytes: bytes, path: stopPath);
+  }
+
+  @override
+  Future<void> deleteFile(String path) async {
+    deleteFileCallCount++;
+    lastDeletedPath = path;
   }
 
   @override

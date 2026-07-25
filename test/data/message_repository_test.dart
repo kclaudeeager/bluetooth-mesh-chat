@@ -336,4 +336,34 @@ void main() {
       await sub.cancel();
     });
   });
+
+  group('deleteAllChats', () {
+    test('deleteAllChats wipes messages and conversations only', () async {
+      final repo = MessageRepository(db);
+      final convo = await repo.ensureNearby();
+      await repo.appendIncoming(
+        messageId: 'm1',
+        conversationId: convo.id,
+        senderId: alice.hex,
+        kind: 'text',
+        body: 'hi',
+        createdAt: 1000,
+      );
+      await db.into(db.files).insert(FilesCompanion.insert(
+            id: 'f1',
+            name: 'n',
+            mime: 'x',
+            size: 1,
+            sha256: '',
+            direction: 'incoming',
+            state: 'complete',
+          ));
+
+      await repo.deleteAllChats();
+
+      expect(await db.select(db.messages).get(), isEmpty);
+      expect(await db.select(db.conversations).get(), isEmpty);
+      expect(await db.select(db.files).get(), hasLength(1)); // untouched
+    });
+  });
 }

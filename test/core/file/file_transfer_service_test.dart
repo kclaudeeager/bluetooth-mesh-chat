@@ -753,4 +753,220 @@ void main() {
       expect(b.fts.progressOf(handle.fileId)?.state, TransferState.complete);
     });
   });
+
+  group('FileTransferService: view-once (F5 T3)', () {
+    /// Decodes every `FILE_OFFER` frame seen on [tap] into raw payload
+    /// bytes, keyed by the offer's fileId hex — lets a test inspect exactly
+    /// what went over the wire (flags byte presence, sha256 bytes) rather
+    /// than only what the decoded `FileOffer` reports.
+    Map<String, Uint8List> collectOfferPayloads(List<InboundFrame> frames) {
+      final out = <String, Uint8List>{};
+      for (final f in frames) {
+        final full = Reassembler().accept(f.from, f.bytes);
+        if (full == null) continue;
+        final Packet decoded;
+        try {
+          decoded = const PacketCodec().decode(full);
+        } on PacketFormatException {
+          continue;
+        }
+        if (decoded.type != PacketType.fileOffer) continue;
+        final offer = decodeOffer(decoded.payload);
+        out[FileTransferServiceTestHex.hex(offer.fileId)] = decoded.payload;
+      }
+      return out;
+    }
+
+    test('view-once file A->B round-trips with ReceivedFile.viewOnce==true, '
+        'and the wire OFFER carries a zeroed sha256 plus a flags byte with '
+        'the view-once bit set', () async {
+      final net = InMemoryNetwork();
+      final a = await FileNode.create(net, 'A', chunkSize: 150);
+      ReceivedFile? received;
+      final b = await FileNode.create(net, 'B',
+          chunkSize: 150, onFileReceived: (f) => received = f);
+
+      final tap = net.node('TAP');
+      final tapFrames = <InboundFrame>[];
+      tap.inbound.listen(tapFrames.add);
+
+      net.link('A', 'B');
+      net.link('A', 'TAP');
+      await settle();
+
+      final bId = await b.id;
+      final bytes = _bytesOf(3000, seed: 55);
+
+      final handle = await a.fts.sendFile(
+        to: bId,
+        name: 'secret.jpg',
+        mime: 'image/jpeg',
+        bytes: bytes,
+        viewOnce: true,
+      );
+
+      final bDone = await waitForTerminal(b.fts, handle.fileId);
+      final aDone = await waitForTerminal(a.fts, handle.fileId);
+
+      expect(bDone.state, TransferState.complete);
+      expect(aDone.state, TransferState.complete);
+      expect(bDone.viewOnce, isTrue);
+      expect(aDone.viewOnce, isTrue);
+
+      expect(received, isNotNull);
+      expect(received!.bytes, equals(bytes));
+      expect(received!.viewOnce, isTrue);
+
+      final offers = collectOfferPayloads(tapFrames);
+      final payload = offers[FileTransferServiceTestHex.hex(handle.fileId)];
+      expect(payload, isNotNull);
+      // fileId(16) + size(8) + sha256(32) + nameLen(2) + name + mimeLen(2) +
+      // mime + flags(1) -- the trailing flags byte is present (non-zero
+      // flags), one byte longer than a flagless offer of the same shape.
+      final expectedLenWithoutFlags =
+          16 + 8 + 32 + 2 + 'secret.jpg'.length + 2 + 'image/jpeg'.length;
+      expect(payload!.length, expectedLenWithoutFlags + 1);
+      expect(payload.last & FileOfferFlags.viewOnce, isNot(0));
+      final wireSha = payload.sublist(24, 56);
+      expect(wireSha, equals(Uint8List(32))); // 32 zero bytes -- never the
+      // plaintext hash for a view-once offer (attack fix: a flooded
+      // cleartext content fingerprint would survive local deletion).
+      expect(wireSha, isNot(equals(await sha256Of(bytes))));
+    });
+
+    test('a non-view-once transfer still carries the real plaintext sha256 '
+        'on the wire (offer has no trailing flags byte) and still verifies '
+        'it on receipt (regression)', () async {
+      final net = InMemoryNetwork();
+      final a = await FileNode.create(net, 'A', chunkSize: 150);
+      ReceivedFile? received;
+      final b = await FileNode.create(net, 'B',
+          chunkSize: 150, onFileReceived: (f) => received = f);
+
+      final tap = net.node('TAP');
+      final tapFrames = <InboundFrame>[];
+      tap.inbound.listen(tapFrames.add);
+
+      net.link('A', 'B');
+      net.link('A', 'TAP');
+      await settle();
+
+      final bId = await b.id;
+      final bytes = _bytesOf(3000, seed: 66);
+
+      final handle = await a.fts.sendFile(
+        to: bId,
+        name: 'photo.bin',
+        mime: 'application/octet-stream',
+        bytes: bytes,
+      );
+
+      final bDone = await waitForTerminal(b.fts, handle.fileId);
+      expect(bDone.state, TransferState.complete);
+      expect(bDone.viewOnce, isFalse);
+      expect(received, isNotNull);
+      expect(received!.bytes, equals(bytes));
+      expect(received!.viewOnce, isFalse);
+
+      final offers = collectOfferPayloads(tapFrames);
+      final payload = offers[FileTransferServiceTestHex.hex(handle.fileId)];
+      expect(payload, isNotNull);
+      final expectedLenWithoutFlags = 16 +
+          8 +
+          32 +
+          2 +
+          'photo.bin'.length +
+          2 +
+          'application/octet-stream'.length;
+      // No trailing flags byte at all -- byte-identical in shape to the
+      // pre-view-once wire format (mixed-version compatibility).
+      expect(payload!.length, expectedLenWithoutFlags);
+      final wireSha = payload.sublist(24, 56);
+      expect(wireSha, equals(await sha256Of(bytes)));
+    });
+
+    test('reconnect re-offer preserves the view-once flag: the very first '
+        'OFFER never arrives, then reconnecting re-sends it and B still '
+        'ends up with a view-once file', () async {
+      final net = InMemoryNetwork();
+      final a =
+          await FileNode.create(net, 'A', chunkSize: 80, ackEveryChunks: 1000);
+      ReceivedFile? received;
+      final b = await FileNode.create(net, 'B',
+          chunkSize: 80,
+          ackEveryChunks: 1000,
+          onFileReceived: (f) => received = f);
+
+      final tap = net.node('TAP');
+      final tapFrames = <InboundFrame>[];
+      tap.inbound.listen(tapFrames.add);
+
+      net.link('A', 'B');
+      net.link('A', 'TAP');
+      await settle();
+
+      final bId = await b.id;
+      final bytes = _bytesOf(300, seed: 77);
+
+      // Drop every A->B frame from now on -- the very first FILE_OFFER
+      // never arrives at B, but A->TAP is untouched so the attempt is still
+      // observable on the wire.
+      net.dropAfter('A', 'B', 0);
+
+      final handle = await a.fts.sendFile(
+        to: bId,
+        name: 'once.jpg',
+        mime: 'image/jpeg',
+        bytes: bytes,
+        viewOnce: true,
+      );
+      await settle();
+
+      expect(a.fts.progressOf(handle.fileId)?.state, TransferState.offering);
+      expect(b.fts.progressOf(handle.fileId), isNull);
+
+      final firstAttemptOffers = collectOfferPayloads(tapFrames);
+      final firstAttempt =
+          firstAttemptOffers[FileTransferServiceTestHex.hex(handle.fileId)];
+      expect(firstAttempt, isNotNull);
+      expect(firstAttempt!.last & FileOfferFlags.viewOnce, isNot(0));
+
+      net.unlink('A', 'B');
+      await settle();
+      expect(b.fts.progressOf(handle.fileId), isNull);
+
+      // Reconnect: clear the drop and re-link, firing peerConnected and
+      // driving `_sendOffer`'s resume re-send.
+      net.clearDrop('A', 'B');
+      net.link('A', 'B');
+      await settle(40);
+
+      final aDone = a.fts.progressOf(handle.fileId)!;
+      final bDone = b.fts.progressOf(handle.fileId)!;
+      expect(aDone.state, TransferState.complete);
+      expect(bDone.state, TransferState.complete);
+      expect(bDone.viewOnce, isTrue);
+      expect(received, isNotNull);
+      expect(received!.bytes, equals(bytes));
+      expect(received!.viewOnce, isTrue);
+
+      // The re-offer that actually landed at B still carries the flag (and
+      // still a zeroed sha256).
+      final laterOffers = collectOfferPayloads(tapFrames);
+      final resent =
+          laterOffers[FileTransferServiceTestHex.hex(handle.fileId)];
+      expect(resent, isNotNull);
+      expect(resent!.last & FileOfferFlags.viewOnce, isNot(0));
+      final wireSha = resent.sublist(24, 56);
+      expect(wireSha, equals(Uint8List(32)));
+    });
+  });
+}
+
+/// Tiny standalone hex helper for keying offer payloads by fileId in the
+/// view-once tests above -- mirrors `FileTransferService._hex` (private, so
+/// not reusable directly) without needing to expose it.
+abstract final class FileTransferServiceTestHex {
+  static String hex(Uint8List bytes) =>
+      bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
 }
