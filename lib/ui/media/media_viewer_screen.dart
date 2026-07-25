@@ -247,24 +247,57 @@ class _PdfViewer extends StatefulWidget {
 }
 
 class _PdfViewerState extends State<_PdfViewer> {
-  late final PdfControllerPinch _controller;
+  PdfControllerPinch? _controller;
+  Object? _error;
 
   @override
   void initState() {
     super.initState();
-    _controller = PdfControllerPinch(
-      document: PdfDocument.openFile(widget.path),
-    );
+    _open();
+  }
+
+  Future<void> _open() async {
+    // Open the document ourselves (rather than handing the raw
+    // `PdfDocument.openFile` future to the controller) so a parse failure —
+    // pdfx surfaces a corrupt/unsupported file as a native
+    // PlatformException(RENDER_ERROR, 'Invalid PDF format') from this
+    // future — becomes a friendly on-screen message instead of an uncaught
+    // async error. Mirrors _VideoViewer's error handling.
+    try {
+      final document = await PdfDocument.openFile(widget.path);
+      if (!mounted) {
+        await document.close();
+        return;
+      }
+      setState(() {
+        _controller = PdfControllerPinch(document: Future.value(document));
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = e);
+    }
   }
 
   @override
   void dispose() {
-    _controller.dispose();
+    _controller?.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return PdfViewPinch(controller: _controller);
+    if (_error != null) {
+      return const Center(
+        child: Text(
+          "Couldn't open this PDF",
+          style: TextStyle(color: Colors.white70),
+        ),
+      );
+    }
+    final controller = _controller;
+    if (controller == null) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    return PdfViewPinch(controller: controller);
   }
 }
