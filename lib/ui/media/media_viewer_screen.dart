@@ -257,14 +257,17 @@ class _PdfViewerState extends State<_PdfViewer> {
   }
 
   Future<void> _open() async {
-    // Open the document ourselves (rather than handing the raw
-    // `PdfDocument.openFile` future to the controller) so a parse failure —
-    // pdfx surfaces a corrupt/unsupported file as a native
-    // PlatformException(RENDER_ERROR, 'Invalid PDF format') from this
-    // future — becomes a friendly on-screen message instead of an uncaught
-    // async error. Mirrors _VideoViewer's error handling.
+    // Open from BYTES, not the path: pdfx's `openFile` resolves the path
+    // natively and is unreliable for app-sandbox paths on iOS (it can reject
+    // a perfectly valid PDF), whereas `openData` hands PDFium the bytes
+    // directly. We also open the document ourselves (rather than handing the
+    // future to the controller) so a genuine parse failure — pdfx surfaces a
+    // corrupt/unsupported file as a native PlatformException(RENDER_ERROR,
+    // 'Invalid PDF format') — becomes a friendly on-screen message instead of
+    // an uncaught async error. Mirrors _VideoViewer's error handling.
     try {
-      final document = await PdfDocument.openFile(widget.path);
+      final bytes = await File(widget.path).readAsBytes();
+      final document = await PdfDocument.openData(bytes);
       if (!mounted) {
         await document.close();
         return;
