@@ -282,6 +282,68 @@ void main() {
   });
 
   test(
+      'inbound file-transfer packets addressed to me from a known contact '
+      'bypass the per-peer rate limit (F7a: a drained bucket must not drop '
+      'file chunks, or a large accepted transfer stalls)', () async {
+    // Freeze the clock at "now" so the inbound TokenBucket never refills (the
+    // closure returns the same instant every call) — this makes the drain
+    // deterministic and reproduces the F7a stall condition (a transfer
+    // bursting past burst=40) without depending on CI scheduling. Use the
+    // real current time, not a fixed past date, so packets (stamped with the
+    // default real epoch clock) still pass `_timestampSane`, as the sibling
+    // "completed packets are still rate-limited per peer" test does.
+    final frozen = DateTime.now();
+    final net = InMemoryNetwork();
+    final a = await Node.create(net, 'A', clock: () => frozen);
+    final b = await Node.create(net, 'B', clock: () => frozen);
+    net.link('A', 'B');
+    await settle();
+
+    final bId = await b.identity.deviceId;
+
+    // Drain B's inbound bucket for A: burst is 40 and the clock is frozen, so
+    // once enough packets have arrived the bucket is empty and stays empty.
+    for (var i = 0; i < 60; i++) {
+      await a.router.sendPacket(
+        type: PacketType.message,
+        recipient: bId,
+        payload: Uint8List.fromList([i & 0xff]),
+      );
+    }
+    await settle();
+
+    final deliveredMessages =
+        b.delivered.where((p) => p.type == PacketType.message).length;
+    // Proof the bucket actually drained: not all 60 plain messages got in.
+    expect(deliveredMessages, lessThan(60),
+        reason: 'the rate limiter should have dropped some plain messages');
+
+    final beforeExtra = b.delivered.length;
+
+    // A further PLAIN message is still dropped (bucket empty, frozen clock)...
+    await a.router.sendPacket(
+      type: PacketType.message,
+      recipient: bId,
+      payload: Uint8List.fromList([0xAA]),
+    );
+    await settle();
+    expect(b.delivered.length, beforeExtra,
+        reason: 'a non-file packet must still be rate-limited when drained');
+
+    // ...but a file-transfer CHUNK addressed to B from this KNOWN contact is
+    // delivered despite the empty bucket — the F7a exemption keeps an accepted
+    // transfer from stalling under burst.
+    await a.router.sendPacket(
+      type: PacketType.fileChunk,
+      recipient: bId,
+      payload: Uint8List.fromList([0xBB]),
+    );
+    await settle();
+    expect(b.delivered.where((p) => p.type == PacketType.fileChunk).length, 1,
+        reason: 'file-transfer packets from a known contact bypass the limit');
+  });
+
+  test(
       'a packet fragmenting into more frames than the rate-limit burst still '
       'delivers (rate-limit is per reassembled packet, not per fragment)',
       () async {
