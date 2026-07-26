@@ -622,6 +622,12 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
       }());
     },
   );
+  // F7a: let the router exempt an active transfer's file packets from the
+  // per-peer inbound rate limit (a burst of chunks + a concurrent DM would
+  // otherwise drop a chunk and stall the transfer). Gated on an ACTIVE
+  // transfer so the exemption can't be abused by a stranger.
+  router.hasActiveFileTransfer = fileTransfer.hasActiveTransferWith;
+
   // Persist every progress/state update. Capture the subscription so it can
   // be cancelled on dispose — matching ChatService's own subscription
   // management (chat_service.dart) rather than leaving a listener dangling on

@@ -6,6 +6,7 @@ import 'package:bluetooth_chat/core/identity/device_id.dart';
 import 'package:bluetooth_chat/core/identity/identity.dart';
 import 'package:bluetooth_chat/core/mesh/contact_store.dart';
 import 'package:bluetooth_chat/core/mesh/mesh_router.dart';
+import 'package:bluetooth_chat/core/protocol/packet.dart';
 import 'package:bluetooth_chat/web_share/network_address.dart';
 import 'package:bluetooth_chat/web_share/web_share_service.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -109,6 +110,22 @@ class SocketExceptionLike implements Exception {
 
 Uint8List _bytesOf(int length, {int seed = 0}) =>
     Uint8List.fromList(List.generate(length, (i) => (i + seed) % 256));
+
+/// True if the ASCII bytes of [needle] appear contiguously in [haystack].
+bool _containsAscii(Uint8List haystack, String needle) {
+  final n = needle.codeUnits;
+  for (var i = 0; i + n.length <= haystack.length; i++) {
+    var match = true;
+    for (var j = 0; j < n.length; j++) {
+      if (haystack[i + j] != n[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return true;
+  }
+  return false;
+}
 
 void main() {
   group('HttpFileTransfer', () {
@@ -370,6 +387,44 @@ void main() {
       expect(firstResult, isNotNull);
       expect(received, hasLength(1));
       expect(received.single.name, 'first.bin');
+    });
+
+    test('the fileHttpOffer travels end-to-end encrypted: the wire packet is '
+        'flagged encrypted and the cleartext ip/token do not appear in its '
+        'payload', () async {
+      final net = InMemoryNetwork();
+      final b = await _createNode(net, 'B', address: _loopback);
+      final a = await _createNode(net, 'A', address: _loopback);
+      net.link('A', 'B');
+      await settle();
+
+      // Capture the raw offer packet as it is delivered to B (before B's
+      // HttpFileTransfer decrypts it).
+      Packet? offerPkt;
+      final sub = b.router.delivered.listen((p) {
+        if (p.type == PacketType.fileHttpOffer) offerPkt = p;
+      });
+
+      final bId = await b.id;
+      final result = await a.httpTransfer.trySendViaWifi(
+        to: bId,
+        name: 'x.bin',
+        mime: 'application/octet-stream',
+        bytes: _bytesOf(64, seed: 8),
+        viewOnce: false,
+      );
+      await settle(20);
+      await sub.cancel();
+
+      // It still round-trips (B decrypted, fetched, ack'd).
+      expect(result, isNotNull);
+
+      expect(offerPkt, isNotNull);
+      // The packet is flagged encrypted...
+      expect(offerPkt!.flags & PacketFlags.encrypted, isNot(0));
+      // ...and the sender's loopback ip does NOT appear in cleartext in the
+      // sealed payload (it would, were the offer sent unencrypted).
+      expect(_containsAscii(offerPkt!.payload, '127.0.0.1'), isFalse);
     });
   });
 }

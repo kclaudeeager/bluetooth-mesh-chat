@@ -202,6 +202,22 @@ class FileTransferService {
     return _outgoing[key]?.progress() ?? _incoming[key]?.progress();
   }
 
+  /// Whether there is a non-terminal transfer (either direction) with [peer].
+  /// Wired into `MeshRouter` (see `providers.dart`) as the gate for exempting
+  /// inbound file-transfer packets from the per-peer rate limit: only a peer
+  /// we are actively transferring with earns the exemption, so a stranger who
+  /// merely knows a contact's DeviceId cannot use file-typed packets to force
+  /// signature verifies (F7a hardening).
+  bool hasActiveTransferWith(DeviceId peer) {
+    for (final t in _outgoing.values) {
+      if (t.to == peer && !_isTerminal(t.state)) return true;
+    }
+    for (final t in _incoming.values) {
+      if (t.from == peer && !_isTerminal(t.state)) return true;
+    }
+    return false;
+  }
+
   /// The decrypted, SHA-256-verified bytes of a completed INCOMING transfer,
   /// or null if unknown/not yet complete.
   ///
