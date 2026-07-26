@@ -318,4 +318,32 @@ void main() {
     expect(disposition, contains('attachment; filename="photo-__.jpg"'));
     expect(disposition.codeUnits.every((c) => c <= 255), isTrue);
   });
+
+  group('serveOneBlob (F6 Wi-Fi single-blob mode)', () {
+    test('the right token GETs the blob once; a wrong token is 404 and a '
+        'second GET of the right token is 410 (single-download)', () async {
+      service = WebShareService();
+      final blob = Uint8List.fromList(List.generate(256, (i) => i % 256));
+      final (:token, :port) = await service.serveOneBlob(
+        blob: blob,
+        portPicker: () => 0,
+        tokenGen: () => 'right-token',
+      );
+
+      final base = 'http://${InternetAddress.loopbackIPv4.address}:$port/b';
+
+      // A wrong token is rejected without ever serving the blob.
+      final wrong = await client.get(Uri.parse('$base/wrong-token'));
+      expect(wrong.statusCode, 404);
+
+      // The correct token serves the blob exactly once.
+      final ok = await client.get(Uri.parse('$base/$token'));
+      expect(ok.statusCode, 200);
+      expect(ok.bodyBytes, equals(blob));
+
+      // Single-download: a second fetch of the right token is gone.
+      final again = await client.get(Uri.parse('$base/$token'));
+      expect(again.statusCode, 410);
+    });
+  });
 }

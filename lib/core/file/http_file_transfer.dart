@@ -54,6 +54,11 @@ class HttpFileTransfer {
   StreamSubscription<Packet>? _sub;
   final Map<String, _PendingOffer> _pendingOffers = {};
 
+  /// True while a Wi-Fi transfer is in flight. The ephemeral [WebShareService]
+  /// is a single shared server, so only one send may use it at a time; a
+  /// concurrent send falls back to BLE instead of stomping the active one.
+  bool _wifiInFlight = false;
+
   HttpFileTransfer({
     required this.router,
     required this.fileTransfer,
@@ -88,7 +93,27 @@ class HttpFileTransfer {
   /// if the caller should fall back to BLE (nack, timeout, no IP, or any
   /// error). The caller is responsible for calling
   /// `fileTransfer.sendFile()` on `null`.
+  ///
+  /// Only one Wi-Fi transfer runs at a time (see [_wifiInFlight]): a
+  /// concurrent call returns `null` immediately, falling back to BLE.
   Future<Uint8List?> trySendViaWifi({
+    required DeviceId to,
+    required String name,
+    required String mime,
+    required Uint8List bytes,
+    required bool viewOnce,
+  }) async {
+    if (_wifiInFlight) return null;
+    _wifiInFlight = true;
+    try {
+      return await _doSendViaWifi(
+        to: to, name: name, mime: mime, bytes: bytes, viewOnce: viewOnce);
+    } finally {
+      _wifiInFlight = false;
+    }
+  }
+
+  Future<Uint8List?> _doSendViaWifi({
     required DeviceId to,
     required String name,
     required String mime,
@@ -117,7 +142,10 @@ class HttpFileTransfer {
       fileId: sealed.fileId,
       port: port,
       plaintextSize: sealed.plaintextSize,
-      sha256: sealed.sha256,
+      // Zero the sha for view-once, mirroring the BLE path (`_sendOffer`): a
+      // view-once file's plaintext hash must not travel on the wire. The
+      // receiver skips sha verification when it is zeroed.
+      sha256: viewOnce ? Uint8List(32) : sealed.sha256,
       viewOnce: viewOnce,
       ip: address.ip,
       name: name,
@@ -219,12 +247,11 @@ class HttpFileTransfer {
       return;
     }
 
-    // SHA-256 of the PLAINTEXT can't be verified here because we only have
-    // the sealed ciphertext — the offer.sha256 is a hash of the original
-    // plaintext, not the blob. CryptoBox AEAD MAC already provides strong
-    // integrity verification during decryption, so there is no need for a
-    // redundant pre-decrypt hash check.
-
+    // The plaintext SHA-256 is verified AFTER decrypt (inside
+    // `ingestSealedBlob`, mirroring the BLE path) — it can't be checked here
+    // against the still-sealed ciphertext. `offer.sha256` is the sender's
+    // declared plaintext hash (zeroed for view-once); a mismatch throws and
+    // we NACK below.
     try {
       await fileTransfer.ingestSealedBlob(
         fileId: offer.fileId,
@@ -233,6 +260,7 @@ class HttpFileTransfer {
         mime: offer.mime,
         sealed: blob,
         viewOnce: offer.viewOnce,
+        expectedSha256: offer.sha256,
       );
     } catch (e) {
       developer.log(

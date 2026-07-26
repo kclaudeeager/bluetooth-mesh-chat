@@ -342,10 +342,16 @@ class FileTransferService {
 
   /// Decrypts and delivers a sealed blob received over HTTP (F6 Wi-Fi path).
   /// Runs the same CryptoBox decrypt → SHA-256 verify → onFileReceived
-  /// pipeline as the BLE path's `_finishIncoming`.
+  /// pipeline as the BLE path's `_finishIncoming`: [expectedSha256] is the
+  /// offer's declared plaintext hash and, when it is non-zero, must match the
+  /// decrypted bytes. A zeroed hash means the offer carried no sha (view-once
+  /// — see `_sendOffer`), so the check is skipped, exactly as the BLE path
+  /// does. The AEAD MAC already authenticates that the ciphertext decrypts to
+  /// what the sender sealed; this additionally catches a sender that
+  /// mis-declared the hash.
   ///
   /// Returns the decrypted plaintext on success, or throws on any failure
-  /// (decrypt, integrity, etc.) so the caller can send a NACK.
+  /// (decrypt, integrity mismatch, etc.) so the caller can send a NACK.
   Future<Uint8List> ingestSealedBlob({
     required Uint8List fileId,
     required DeviceId from,
@@ -353,6 +359,7 @@ class FileTransferService {
     required String mime,
     required Uint8List sealed,
     required bool viewOnce,
+    Uint8List? expectedSha256,
   }) async {
     final selfId = await _self();
     final aad = _fileAad(
@@ -366,6 +373,13 @@ class FileTransferService {
       box: sealed,
       aad: aad,
     );
+
+    if (expectedSha256 != null && expectedSha256.any((b) => b != 0)) {
+      final actualSha = await sha256Of(plaintext);
+      if (!_bytesEqual(actualSha, expectedSha256)) {
+        throw StateError('sha256 mismatch on HTTP-received file $name');
+      }
+    }
 
     onFileReceived?.call(ReceivedFile(
       fileId: fileId,

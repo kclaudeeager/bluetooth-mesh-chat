@@ -9,6 +9,7 @@ import 'package:bluetooth_chat/core/mesh/mesh_router.dart';
 import 'package:bluetooth_chat/web_share/network_address.dart';
 import 'package:bluetooth_chat/web_share/web_share_service.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 
 import '../../support/in_memory_network.dart';
 import '../../support/test_nodes.dart' show settle;
@@ -42,6 +43,7 @@ Future<_TestNode> _createNode(
   NetworkAddress? address,
   Duration ackWaitTimeout = const Duration(seconds: 2),
   Duration fetchTimeout = const Duration(seconds: 2),
+  http.Client? httpClient,
 }) async {
   final identity = await Identity.generate(displayName: name);
   final contacts = InMemoryContactStore();
@@ -70,6 +72,7 @@ Future<_TestNode> _createNode(
     contacts: contacts,
     ackWaitTimeout: ackWaitTimeout,
     fetchTimeout: fetchTimeout,
+    httpClient: httpClient,
   );
   await httpTransfer.start();
 
@@ -86,6 +89,22 @@ class _FixedNetworkAddress implements NetworkAddressProvider {
 class _NullNetworkAddress implements NetworkAddressProvider {
   @override
   Future<NetworkAddress?> currentIpv4() async => null;
+}
+
+/// An http client whose every request throws — used to simulate a receiver
+/// whose HTTP GET of the sealed blob fails (Wi-Fi dropped, wrong subnet, etc.).
+class _FailingClient extends http.BaseClient {
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    throw const SocketExceptionLike('simulated fetch failure');
+  }
+}
+
+class SocketExceptionLike implements Exception {
+  final String message;
+  const SocketExceptionLike(this.message);
+  @override
+  String toString() => 'SocketExceptionLike: $message';
 }
 
 Uint8List _bytesOf(int length, {int seed = 0}) =>
@@ -278,6 +297,79 @@ void main() {
       expect(received, hasLength(2));
       expect(received[0].name, 'file1.bin');
       expect(received[1].name, 'file2.bin');
+    });
+
+    test('nack path: receiver fetch fails → it NACKs and the sender falls '
+        'back to BLE (returns null), delivering nothing over Wi-Fi', () async {
+      final net = InMemoryNetwork();
+      ReceivedFile? receivedB;
+      // B's HTTP client always throws, so its GET of the sealed blob fails →
+      // B sends a fetchFailed NACK back to A.
+      final b = await _createNode(net, 'B',
+          address: _loopback,
+          onFileReceived: (f) => receivedB = f,
+          httpClient: _FailingClient());
+      final a = await _createNode(net, 'A', address: _loopback);
+      net.link('A', 'B');
+      await settle();
+
+      final bId = await b.id;
+      final result = await a.httpTransfer.trySendViaWifi(
+        to: bId,
+        name: 'test.bin',
+        mime: 'application/octet-stream',
+        bytes: _bytesOf(120, seed: 5),
+        viewOnce: false,
+      );
+      await settle(20);
+
+      // A got a NACK → returns null so the caller uses BLE instead.
+      expect(result, isNull);
+      // Nothing was delivered over the Wi-Fi path.
+      expect(receivedB, isNull);
+    });
+
+    test('only one Wi-Fi transfer at a time: a send started while another is '
+        'in flight returns null (BLE fallback), not stomping the first',
+        () async {
+      final net = InMemoryNetwork();
+      final received = <ReceivedFile>[];
+      final b = await _createNode(net, 'B',
+          address: _loopback, onFileReceived: (f) => received.add(f));
+      final a = await _createNode(net, 'A', address: _loopback);
+      net.link('A', 'B');
+      await settle();
+
+      final bId = await b.id;
+
+      // Start the first send but DON'T await it — `trySendViaWifi` runs
+      // synchronously up to its first await, setting the in-flight guard
+      // before it yields.
+      final first = a.httpTransfer.trySendViaWifi(
+        to: bId,
+        name: 'first.bin',
+        mime: 'application/octet-stream',
+        bytes: _bytesOf(80, seed: 1),
+        viewOnce: false,
+      );
+
+      // A concurrent send while the first is in flight is refused immediately
+      // (falls back to BLE) rather than tearing down the shared server.
+      final second = await a.httpTransfer.trySendViaWifi(
+        to: bId,
+        name: 'second.bin',
+        mime: 'application/octet-stream',
+        bytes: _bytesOf(80, seed: 2),
+        viewOnce: false,
+      );
+      expect(second, isNull);
+
+      // The first send still completes cleanly.
+      final firstResult = await first;
+      await settle(20);
+      expect(firstResult, isNotNull);
+      expect(received, hasLength(1));
+      expect(received.single.name, 'first.bin');
     });
   });
 }
