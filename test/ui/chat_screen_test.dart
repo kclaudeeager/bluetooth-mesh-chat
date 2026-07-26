@@ -71,6 +71,8 @@ class _SpyChatService extends ChatService {
     lastNearbyText = text;
   }
 
+  String? lastFileDmCaption;
+
   @override
   Future<void> sendFileDm({
     required DeviceId to,
@@ -79,6 +81,7 @@ class _SpyChatService extends ChatService {
     required Uint8List bytes,
     int? durationMs,
     bool viewOnce = false,
+    String? caption,
   }) async {
     sendFileDmCallCount++;
     lastFileDmTo = to;
@@ -87,6 +90,7 @@ class _SpyChatService extends ChatService {
     lastFileDmBytes = bytes;
     lastFileDmDurationMs = durationMs;
     lastFileDmViewOnce = viewOnce;
+    lastFileDmCaption = caption;
   }
 }
 
@@ -636,16 +640,24 @@ void main() {
           findsOneWidget);
       expect(find.text('0:03'), findsOneWidget);
 
+      // F8: tapping the preview's send opens the pre-send sheet (view-once +
+      // caption) rather than sending immediately.
       await tester.tap(find.byKey(const Key('chat-voice-preview-send')));
-      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(spy.sendFileDmCallCount, 0);
+      expect(find.byKey(const Key('pre-send-send')), findsOneWidget);
+
+      // Confirm from the sheet — now it dispatches.
+      await tester.tap(find.byKey(const Key('pre-send-send')));
+      await tester.pumpAndSettle();
 
       expect(spy.sendFileDmCallCount, 1);
       expect(spy.lastFileDmBytes, recordedBytes);
       expect(spy.lastFileDmMime, 'audio/mp4');
       expect(spy.lastFileDmName, endsWith('.m4a'));
       expect(spy.lastFileDmDurationMs, 3000);
-      // F5 Task 5: viewOnceDefaultProvider defaults to false (no override
-      // here), so a voice note sends as a normal (non-view-once) file.
+      // viewOnceDefaultProvider defaults to false (no override here), so the
+      // sheet's toggle starts off and the voice note sends non-view-once.
       expect(spy.lastFileDmViewOnce, isFalse);
       // Preview row gone, temp file cleaned up, normal input row back.
       expect(find.byKey(const Key('chat-voice-preview')), findsNothing);
@@ -694,8 +706,12 @@ void main() {
       await tester.pump(const Duration(seconds: 3));
       await tester.tap(find.byKey(const Key('chat-recording-stop-button')));
       await tester.pump();
+      // F8: the pre-send sheet's view-once toggle is pre-filled from the
+      // (overridden-true) Settings default, so confirming sends view-once.
       await tester.tap(find.byKey(const Key('chat-voice-preview-send')));
-      await tester.pump();
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('pre-send-send')));
+      await tester.pumpAndSettle();
 
       expect(spy.sendFileDmCallCount, 1);
       expect(spy.lastFileDmViewOnce, isTrue);

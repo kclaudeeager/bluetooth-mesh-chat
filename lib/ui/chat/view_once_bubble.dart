@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../app/providers.dart';
 import '../../data/app_database.dart' hide Contact;
 import '../media/media_viewer_screen.dart';
+import 'media_caption.dart';
 
 /// Renders one `kind:'file'` chat message whose `FileRow.viewOnce` is
 /// `true` (F5) -- never a thumbnail/preview, only one of four inert or
@@ -152,12 +153,24 @@ class ViewOnceBubble extends ConsumerWidget {
         color: bubbleColor,
         borderRadius: BorderRadius.circular(16),
       ),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, size: 18, color: textColor),
-          const SizedBox(width: 8),
-          Text(label, style: TextStyle(color: textColor)),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 18, color: textColor),
+              const SizedBox(width: 8),
+              Text(label, style: TextStyle(color: textColor)),
+            ],
+          ),
+          // F8: the caption is plain text, so it survives the view-once burn.
+          MediaCaption(
+            message.caption,
+            key: Key('caption-${message.id}'),
+            color: textColor,
+          ),
         ],
       ),
     );

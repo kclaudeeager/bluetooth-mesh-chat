@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/providers.dart';
 import '../../data/app_database.dart' hide Contact;
+import 'media_caption.dart';
 
 /// Renders one `kind:'file'` chat message whose file is an `audio/*` voice
 /// note -- the playback counterpart of `FileCard` (which renders every
@@ -73,54 +74,68 @@ class VoiceMessageBubble extends ConsumerWidget {
                 color: bubbleColor,
                 borderRadius: BorderRadius.circular(16),
               ),
-              child: rowAsync.when(
-                loading: () => _receiving(textColor),
-                error: (_, _) => _receiving(textColor),
-                data: (row) {
-                  if (row == null || row.localPath == null || fs == null) {
-                    return _receiving(textColor);
-                  }
-                  if (isMine && (row.state == 'failed' || row.state == 'cancelled')) {
-                    return Row(
-                      key: Key('voice-failed-${message.id}'),
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.error_outline, size: 18, color: textColor),
-                        const SizedBox(width: 8),
-                        Text(
-                          row.state == 'cancelled'
-                              ? 'Cancelled'
-                              : 'Failed to send',
-                          style: TextStyle(color: textColor),
-                        ),
-                      ],
-                    );
-                  }
-                  if (isMine && row.state != 'complete') {
-                    final progress = row.size > 0
-                        ? row.bytesTransferred / row.size
-                        : null;
-                    return Row(
-                      key: Key('voice-progress-${message.id}'),
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.mic, size: 18, color: textColor),
-                        const SizedBox(width: 8),
-                        SizedBox(
-                          width: 96,
-                          child: LinearProgressIndicator(value: progress),
-                        ),
-                      ],
-                    );
-                  }
-                  return _Player(
-                    path: fs.resolve(row.localPath!),
-                    messageId: message.id,
-                    textColor: textColor,
-                    fileId: row.id,
-                    durationMs: row.durationMs,
-                  );
-                },
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  rowAsync.when(
+                    loading: () => _receiving(textColor),
+                    error: (_, _) => _receiving(textColor),
+                    data: (row) {
+                      if (row == null || row.localPath == null || fs == null) {
+                        return _receiving(textColor);
+                      }
+                      if (isMine &&
+                          (row.state == 'failed' || row.state == 'cancelled')) {
+                        return Row(
+                          key: Key('voice-failed-${message.id}'),
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.error_outline,
+                                size: 18, color: textColor),
+                            const SizedBox(width: 8),
+                            Text(
+                              row.state == 'cancelled'
+                                  ? 'Cancelled'
+                                  : 'Failed to send',
+                              style: TextStyle(color: textColor),
+                            ),
+                          ],
+                        );
+                      }
+                      if (isMine && row.state != 'complete') {
+                        final progress = row.size > 0
+                            ? row.bytesTransferred / row.size
+                            : null;
+                        return Row(
+                          key: Key('voice-progress-${message.id}'),
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.mic, size: 18, color: textColor),
+                            const SizedBox(width: 8),
+                            SizedBox(
+                              width: 96,
+                              child: LinearProgressIndicator(value: progress),
+                            ),
+                          ],
+                        );
+                      }
+                      return _Player(
+                        path: fs.resolve(row.localPath!),
+                        messageId: message.id,
+                        textColor: textColor,
+                        fileId: row.id,
+                        durationMs: row.durationMs,
+                      );
+                    },
+                  ),
+                  // F8: optional caption under the voice note.
+                  MediaCaption(
+                    message.caption,
+                    key: Key('caption-${message.id}'),
+                    color: textColor,
+                  ),
+                ],
               ),
             ),
           ),
