@@ -71,3 +71,22 @@ class ViewOnceDefaultNotifier extends Notifier<bool> {
     await ref.read(sharedPreferencesProvider).setBool(_key, enabled);
   }
 }
+
+/// Whether to attempt sending media files over local HTTP (same LAN) before
+/// falling back to Bluetooth (`pref.sendMediaOverWifi`, default OFF).
+final sendMediaOverWifiProvider =
+    NotifierProvider<SendMediaOverWifiNotifier, bool>(
+        SendMediaOverWifiNotifier.new);
+
+class SendMediaOverWifiNotifier extends Notifier<bool> {
+  static const _key = 'pref.sendMediaOverWifi';
+
+  @override
+  bool build() =>
+      ref.watch(sharedPreferencesProvider).getBool(_key) ?? false;
+
+  Future<void> set(bool enabled) async {
+    state = enabled;
+    await ref.read(sharedPreferencesProvider).setBool(_key, enabled);
+  }
+}

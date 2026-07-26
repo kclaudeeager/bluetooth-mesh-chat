@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:shelf/shelf_io.dart' as shelf_io;
@@ -25,11 +26,21 @@ import 'share_session.dart';
 /// closes the underlying server. There is at most one session per
 /// `WebShareService` instance -- call [start] again on a fresh instance for
 /// another share.
+///
+/// ## Single-download blob serving (F6)
+///
+/// [serveOneBlob] provides a separate mode for serving a single sealed
+/// ciphertext blob at a random token, with single-download teardown. This
+/// is used by the Wi-Fi HTTP file transfer path: the blob is served, the
+/// receiver fetches it once, and the server is torn down immediately. The
+/// existing public-share routes are not affected.
 class WebShareService {
   HttpServer? _server;
   ShareSession? _session;
   Timer? _expiryTimer;
   final _updatesController = StreamController<ShareSession>.broadcast();
+  Completer<void>? _blobServed;
+  bool _blobConsumed = false;
 
   /// Emits the current [ShareSession] whenever it changes: a successful file
   /// download (`downloadCount` incremented), expiry, or an explicit [stop].
@@ -113,6 +124,81 @@ class WebShareService {
       session.state = ShareSessionState.stopped;
       _updatesController.add(session);
     }
+    if (_blobServed != null && !_blobServed!.isCompleted) {
+      _blobServed!.complete();
+    }
+  }
+
+  /// Starts an ephemeral HTTP server serving a single sealed blob at a
+  /// random token. The blob is served once — the server tears down after
+  /// the first successful GET (single-download semantics, critical for
+  /// view-once). Returns the token and port so the caller can embed them
+  /// in a `fileHttpOffer` signal.
+  ///
+  /// If the server is already running (e.g. from a prior [start] or
+  /// [serveOneBlob]), it is stopped first.
+  Future<({String token, int port})> serveOneBlob({
+    required Uint8List blob,
+    Duration ttl = const Duration(seconds: 30),
+    int Function()? portPicker,
+    String Function()? tokenGen,
+  }) async {
+    await stop();
+
+    final token = (tokenGen ?? _defaultTokenGen)();
+    final requestedPort = (portPicker ?? () => 0)();
+
+    _blobServed = Completer<void>();
+    _blobConsumed = false;
+
+    final server = await shelf_io.serve(
+      (request) => _handleBlob(token, blob, request),
+      '0.0.0.0',
+      requestedPort,
+    );
+    _server = server;
+
+    _expiryTimer = Timer(ttl, () {
+      if (_blobServed != null && !_blobServed!.isCompleted) {
+        _blobServed!.complete();
+      }
+      unawaited(stop());
+    });
+
+    return (token: token, port: server.port);
+  }
+
+  /// Completes when the blob has been served or the server has stopped.
+  Future<void> get blobServed => _blobServed?.future ?? Future.value();
+
+  Future<shelf.Response> _handleBlob(
+    String token,
+    Uint8List blob,
+    shelf.Request request,
+  ) async {
+    if (request.method != 'GET') {
+      return shelf.Response(405, body: 'Method not allowed');
+    }
+    final segments = request.url.pathSegments;
+    if (segments.length != 2 || segments[0] != 'b' || segments[1] != token) {
+      return shelf.Response.notFound('Not found');
+    }
+    // Single-download: if already consumed, 410 Gone. The TTL timer will
+    // close the server eventually.
+    if (_blobConsumed) {
+      return shelf.Response(410, body: 'Blob already served');
+    }
+    _blobConsumed = true;
+    if (_blobServed != null && !_blobServed!.isCompleted) {
+      _blobServed!.complete();
+    }
+    return shelf.Response.ok(
+      blob,
+      headers: {
+        'content-type': 'application/octet-stream',
+        'content-length': '${blob.length}',
+      },
+    );
   }
 
   Future<shelf.Response> _handle(ShareSession session, shelf.Request request) async {

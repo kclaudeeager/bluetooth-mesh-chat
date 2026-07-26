@@ -307,6 +307,92 @@ class FileTransferService {
     return _handleFor(fileId);
   }
 
+  /// Encrypts [bytes] for [to] and returns the sealed ciphertext without
+  /// starting a BLE transfer. Used by the Wi-Fi HTTP path to serve the same
+  /// CryptoBox-sealed blob over HTTP.
+  ///
+  /// Throws if [to]'s X25519 key isn't known.
+  Future<SealedFile> sealFile({
+    required DeviceId to,
+    required Uint8List bytes,
+  }) async {
+    final selfId = await _self();
+    final fileId = newFileId();
+    final plainSha = await sha256Of(bytes);
+
+    final recipientX25519 = contacts.x25519For(to);
+    if (recipientX25519 == null) {
+      throw StateError('X25519 key not known for $to');
+    }
+
+    final aad = _fileAad(fileId: fileId, senderId: selfId, recipientId: to);
+    final sealed = await crypto.encryptFor(
+      recipientX25519PublicKey: recipientX25519,
+      plaintext: bytes,
+      aad: aad,
+    );
+
+    return SealedFile(
+      fileId: fileId,
+      sealed: sealed,
+      plaintextSize: bytes.length,
+      sha256: plainSha,
+    );
+  }
+
+  /// Decrypts and delivers a sealed blob received over HTTP (F6 Wi-Fi path).
+  /// Runs the same CryptoBox decrypt → SHA-256 verify → onFileReceived
+  /// pipeline as the BLE path's `_finishIncoming`: [expectedSha256] is the
+  /// offer's declared plaintext hash and, when it is non-zero, must match the
+  /// decrypted bytes. A zeroed hash means the offer carried no sha (view-once
+  /// — see `_sendOffer`), so the check is skipped, exactly as the BLE path
+  /// does. The AEAD MAC already authenticates that the ciphertext decrypts to
+  /// what the sender sealed; this additionally catches a sender that
+  /// mis-declared the hash.
+  ///
+  /// Returns the decrypted plaintext on success, or throws on any failure
+  /// (decrypt, integrity mismatch, etc.) so the caller can send a NACK.
+  Future<Uint8List> ingestSealedBlob({
+    required Uint8List fileId,
+    required DeviceId from,
+    required String name,
+    required String mime,
+    required Uint8List sealed,
+    required bool viewOnce,
+    Uint8List? expectedSha256,
+  }) async {
+    final selfId = await _self();
+    final aad = _fileAad(
+      fileId: fileId,
+      senderId: from,
+      recipientId: selfId,
+    );
+
+    final plaintext = await crypto.decrypt(
+      myX25519KeyPair: identity.x25519KeyPair,
+      box: sealed,
+      aad: aad,
+    );
+
+    if (expectedSha256 != null && expectedSha256.any((b) => b != 0)) {
+      final actualSha = await sha256Of(plaintext);
+      if (!_bytesEqual(actualSha, expectedSha256)) {
+        throw StateError('sha256 mismatch on HTTP-received file $name');
+      }
+    }
+
+    onFileReceived?.call(ReceivedFile(
+      fileId: fileId,
+      from: from,
+      name: name,
+      mime: mime,
+      bytes: plaintext,
+      viewOnce: viewOnce,
+    ));
+
+    return plaintext;
+  }
+
   TransferHandle _handleFor(Uint8List fileId) => TransferHandle(
         fileId: fileId,
         updates: events.where((p) => _hex(p.fileId) == _hex(fileId)),
@@ -971,4 +1057,20 @@ class _IncomingTransfer {
         bytesTransferred: bytesTransferred,
         viewOnce: viewOnce,
       );
+}
+
+/// The result of [FileTransferService.sealFile]: a CryptoBox-sealed ciphertext
+/// blob ready to serve over HTTP, plus its metadata for the HTTP offer signal.
+class SealedFile {
+  final Uint8List fileId;
+  final Uint8List sealed;
+  final int plaintextSize;
+  final Uint8List sha256;
+
+  const SealedFile({
+    required this.fileId,
+    required this.sealed,
+    required this.plaintextSize,
+    required this.sha256,
+  });
 }

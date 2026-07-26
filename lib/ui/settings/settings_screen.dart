@@ -40,6 +40,7 @@ class SettingsScreen extends ConsumerWidget {
     final themeMode = ref.watch(themeModeProvider);
     final typingEnabled = ref.watch(typingIndicatorsEnabledProvider);
     final viewOnceDefault = ref.watch(viewOnceDefaultProvider);
+    final sendMediaOverWifi = ref.watch(sendMediaOverWifiProvider);
     final colorScheme = Theme.of(context).colorScheme;
 
     return Scaffold(
@@ -114,6 +115,18 @@ class SettingsScreen extends ConsumerWidget {
             value: viewOnceDefault,
             onChanged: (enabled) =>
                 ref.read(viewOnceDefaultProvider.notifier).set(enabled),
+          ),
+          const Divider(),
+          const _SectionHeader('Transfers'),
+          SwitchListTile(
+            key: const Key('settings-wifi-transfer-toggle'),
+            title: const Text('Send media over Wi-Fi when available'),
+            subtitle: const Text(
+              'Faster transfers on the same network; falls back to Bluetooth',
+            ),
+            value: sendMediaOverWifi,
+            onChanged: (enabled) =>
+                ref.read(sendMediaOverWifiProvider.notifier).set(enabled),
           ),
           const Divider(),
           _SectionHeader('Danger zone', color: colorScheme.error),

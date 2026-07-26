@@ -1,7 +1,7 @@
 # F6 — Hybrid Fast-Media-over-Wi-Fi — Design
 
 **Date:** 2026-07-25
-**Status:** DRAFT — awaiting user approval before planning/implementation
+**Status:** APPROVED (decisions confirmed 2026-07-26)
 
 ## Problem
 

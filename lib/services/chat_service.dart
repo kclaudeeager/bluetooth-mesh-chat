@@ -9,6 +9,7 @@ import 'package:cryptography/cryptography.dart' show SecretBoxAuthenticationErro
 import '../core/crypto/crypto_box.dart';
 import '../core/crypto/random_bytes.dart';
 import '../core/file/file_transfer_service.dart';
+import '../core/file/http_file_transfer.dart';
 import '../core/identity/device_id.dart';
 import '../core/identity/identity.dart';
 import '../core/mesh/contact_store.dart';
@@ -68,6 +69,7 @@ class ChatService {
   final CryptoBox crypto;
   final int Function() _clock;
   final bool Function() _shareActivity;
+  final bool Function() _sendMediaOverWifi;
 
   DeviceId? _selfId;
   StreamSubscription<Packet>? _sub;
@@ -89,6 +91,9 @@ class ChatService {
   /// no-op — the composition root wires this to the F3 "share typing
   /// status" preference, keeping this class pure Dart (no direct dependency
   /// on the settings/prefs layer).
+  ///
+  /// [sendMediaOverWifi], when it returns `true`, makes [sendFileDm] try
+  /// the Wi-Fi HTTP path first before falling back to BLE.
   ChatService({
     required this.identity,
     required this.router,
@@ -100,14 +105,26 @@ class ChatService {
     CryptoBox? crypto,
     int Function()? clock,
     bool Function()? shareActivity,
+    bool Function()? sendMediaOverWifi,
   })  : crypto = crypto ?? CryptoBox(),
         _clock = clock ?? _wallClockSeconds,
-        _shareActivity = shareActivity ?? _alwaysShare;
+        _shareActivity = shareActivity ?? _alwaysShare,
+        _sendMediaOverWifi = sendMediaOverWifi ?? _neverWifi;
 
   static int _wallClockSeconds() =>
       DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
   static bool _alwaysShare() => true;
+
+  static bool _neverWifi() => false;
+
+  HttpFileTransfer? _httpFileTransferInstance;
+
+  /// Sets the HTTP file transfer instance. Called by the composition root
+  /// after constructing both ChatService and HttpFileTransfer.
+  void setHttpFileTransfer(HttpFileTransfer? instance) {
+    _httpFileTransferInstance = instance;
+  }
 
   /// Ephemeral typing/recording indicators from peers (F4): fired only from
   /// a strictly-validated inbound `status` packet — see `_onStatus`. Never
@@ -369,14 +386,49 @@ class ChatService {
   }) async {
     final selfId = await _self();
     final convo = await messages.ensureDm(to);
-    final handle = await fileTransfer.sendFile(
-      to: to,
-      name: name,
-      mime: mime,
-      bytes: bytes,
-      viewOnce: viewOnce,
-    );
-    final fileId = FileRepository.hexOf(handle.fileId);
+
+    // F6: try Wi-Fi HTTP path first when the toggle is ON.
+    Uint8List? wifiFileId;
+    if (_sendMediaOverWifi()) {
+      try {
+        final httpTransfer = _httpFileTransferInstance;
+        if (httpTransfer != null) {
+          wifiFileId = await httpTransfer.trySendViaWifi(
+            to: to,
+            name: name,
+            mime: mime,
+            bytes: bytes,
+            viewOnce: viewOnce,
+          );
+        }
+      } catch (e, st) {
+        developer.log(
+          'ChatService: Wi-Fi transfer attempt failed, falling back to BLE: $e',
+          name: 'ChatService',
+          error: e,
+          stackTrace: st,
+        );
+        wifiFileId = null;
+      }
+    }
+
+    Uint8List fileIdBytes;
+    if (wifiFileId != null) {
+      // Wi-Fi succeeded — no BLE transfer needed.
+      fileIdBytes = wifiFileId;
+    } else {
+      // Fall back to BLE transfer.
+      final handle = await fileTransfer.sendFile(
+        to: to,
+        name: name,
+        mime: mime,
+        bytes: bytes,
+        viewOnce: viewOnce,
+      );
+      fileIdBytes = handle.fileId;
+    }
+
+    final fileId = FileRepository.hexOf(fileIdBytes);
     await messages.appendOutgoing(
       conversationId: convo.id,
       senderId: selfId.hex,
@@ -449,8 +501,15 @@ class ChatService {
     // is surfaced separately by the file card (fileTransferProgressProvider);
     // this status only drives the conversation-list tick, exactly as a text
     // DM's 'sent'/'failed' does.
-    final failed =
-        fileTransfer.progressOf(handle.fileId)?.state == TransferState.failed;
+    // When Wi-Fi succeeded, the file is already delivered — mark sent.
+    // When BLE was used, check the transfer progress for failure.
+    bool failed;
+    if (wifiFileId != null) {
+      failed = false; // Wi-Fi ack received — delivered.
+    } else {
+      failed = fileTransfer.progressOf(fileIdBytes)?.state ==
+          TransferState.failed;
+    }
     await messages.markStatus(fileId, failed ? 'failed' : 'sent');
   }
 

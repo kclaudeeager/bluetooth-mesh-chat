@@ -21,6 +21,9 @@ enum PacketType {
   fileAck(0x13),
   fileComplete(0x14),
   fileCancel(0x15),
+  fileHttpOffer(0x16),
+  fileHttpAck(0x17),
+  fileHttpNack(0x18),
   fragment(0x20);
 
   const PacketType(this.wire);

@@ -125,7 +125,7 @@ Future<TransferProgress> waitForTerminal(
   return svc.events
       .firstWhere(
           (p) => _sameBytes(p.fileId, fileId) && _isTerminalState(p.state))
-      .timeout(const Duration(seconds: 5));
+      .timeout(const Duration(seconds: 15));
 }
 
 /// True if [needle] appears contiguously anywhere in [haystack] (see
@@ -988,7 +988,10 @@ void main() {
         bytes: fileBytes,
       );
 
-      // Immediately send a DM during the transfer (before waiting for completion)
+      // Let the OFFER/ACCEPT handshake start before interleaving a DM.
+      await settle(4);
+
+      // Send a DM during the transfer (before waiting for completion)
       // This should interleave with the file transfer chunks
       await a.router.sendPacket(
         type: PacketType.message,

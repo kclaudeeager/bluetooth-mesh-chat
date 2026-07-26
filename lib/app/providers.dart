@@ -39,6 +39,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../core/file/file_transfer_service.dart';
+import '../core/file/http_file_transfer.dart';
 import '../core/identity/device_id.dart';
 import '../core/identity/identity.dart';
 import '../core/mesh/contact_store.dart';
@@ -358,6 +359,7 @@ class ChatSystem {
   final FileRepository fileRepository;
   final FileStorage fileStorage;
   final FileTransferService fileTransfer;
+  final HttpFileTransfer? httpFileTransfer;
 
   /// Whether the underlying transport's `start()` actually came up (Phase
   /// 2b Task 6). `true` for [NullTransport] (a no-op `start()` that never
@@ -382,6 +384,7 @@ class ChatSystem {
     required this.fileRepository,
     required this.fileStorage,
     required this.fileTransfer,
+    this.httpFileTransfer,
     required this.transportAvailable,
   });
 }
@@ -636,17 +639,26 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
     fileTransfer: fileTransfer,
     fileRepository: fileRepository,
     fileStorage: fileStorage,
-    // F4: gates `sendActivityStatus` behind the persisted "share typing
-    // status" preference. `ref.read` here is deliberate -- it is evaluated
-    // fresh, against the container, on every call (not captured once at
-    // construction time), so a mid-session toggle of the preference takes
-    // effect immediately, and the choice survives process death because
-    // the preference itself is persisted (see typingIndicatorsEnabledProvider).
     shareActivity: () => ref.read(typingIndicatorsEnabledProvider),
+    sendMediaOverWifi: () => ref.read(sendMediaOverWifiProvider),
   );
   await chatService.start();
 
+  // F6: Wi-Fi HTTP file transfer coordinator. Constructed AFTER
+  // FileTransferService (needs sealFile/ingestSealedBlob) and AFTER
+  // ChatService (needs router.delivered subscription). Started immediately.
+  final httpFileTransfer = HttpFileTransfer(
+    router: router,
+    fileTransfer: fileTransfer,
+    webShare: ref.read(webShareServiceProvider),
+    networkAddress: ref.read(networkAddressProvider),
+    contacts: contactStore,
+  );
+  chatService.setHttpFileTransfer(httpFileTransfer);
+  await httpFileTransfer.start();
+
   ref.onDispose(() {
+    unawaited(httpFileTransfer.stop());
     unawaited(fileEventsSub.cancel());
     unawaited(chatService.stop());
     unawaited(fileTransfer.stop());
@@ -663,6 +675,7 @@ final chatSystemProvider = FutureProvider<ChatSystem>((ref) async {
     fileRepository: fileRepository,
     fileStorage: fileStorage,
     fileTransfer: fileTransfer,
+    httpFileTransfer: httpFileTransfer,
     transportAvailable: transport.isAvailable,
   );
 }, retry: _noRetry);
@@ -730,6 +743,13 @@ final chatServiceProvider = FutureProvider<ChatService>(
 /// or watch its `events`).
 final fileTransferServiceProvider = FutureProvider<FileTransferService>(
   (ref) async => (await ref.watch(chatSystemProvider.future)).fileTransfer,
+  retry: _noRetry,
+);
+
+/// Convenience projection of [chatSystemProvider] for the Wi-Fi HTTP file
+/// transfer coordinator (F6). `null` if the system hasn't composed yet.
+final httpFileTransferProvider = FutureProvider<HttpFileTransfer?>(
+  (ref) async => (await ref.watch(chatSystemProvider.future)).httpFileTransfer,
   retry: _noRetry,
 );
 

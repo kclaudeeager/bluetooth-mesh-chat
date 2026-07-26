@@ -57,14 +57,11 @@ dependencies:
   pdfx: ^2.9.2
   gal: ^2.3.2
   shared_preferences: ^2.5.5
+  http: ^1.6.0
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
-
-  # Real HTTP client used by test/web_share/web_share_service_test.dart to
-  # hit a real (loopback) WebShareService shelf server end-to-end.
-  http: ^1.6.0
 
   # Needed directly (not just transitively via flutter_riverpod) so test
   # helpers can name the `Override` type (e.g. a `List<Override>` of
