@@ -116,6 +116,17 @@ bool _isTerminalState(TransferState s) =>
 /// Waits for [fileId]'s transfer on [svc] to reach a terminal state (already
 /// terminal → resolves immediately), driving Dart's event loop forward via
 /// plain `await` rather than guessing a `settle()` round count.
+///
+/// The `.timeout` is a machine-independent safety net, NOT a pacing knob: a
+/// correct transfer resolves the instant it hits terminal (the stream fires
+/// immediately), so a passing test never actually waits this long. It must
+/// stay generous because the value is pure wall-clock — under a contended CI
+/// runner executing many crypto-heavy (Ed25519, JIT) test isolates in
+/// parallel, a multi-chunk transfer's real signing/verifying work can take
+/// several seconds. A tight 5s cap here made the F7a concurrent-send test
+/// flaky on CI while passing locally; 30s (flutter_test's default per-test
+/// timeout) removes the machine-speed sensitivity without hiding a genuine
+/// stall — a truly stuck transfer still fails, just later.
 Future<TransferProgress> waitForTerminal(
     FileTransferService svc, Uint8List fileId) {
   final existing = svc.progressOf(fileId);
@@ -125,7 +136,7 @@ Future<TransferProgress> waitForTerminal(
   return svc.events
       .firstWhere(
           (p) => _sameBytes(p.fileId, fileId) && _isTerminalState(p.state))
-      .timeout(const Duration(seconds: 5));
+      .timeout(const Duration(seconds: 30));
 }
 
 /// True if [needle] appears contiguously anywhere in [haystack] (see
