@@ -1007,6 +1007,95 @@ void main() {
       expect(bEvents, isEmpty);
     });
   });
+
+  group('ChatService: resendMessage (F7b)', () {
+    test('resend a failed text message updates status in place and '
+        're-delivers', () async {
+      final net = InMemoryNetwork();
+      final a = await ChatNode.create(net, 'A');
+      final b = await ChatNode.create(net, 'B');
+      net.link('A', 'B');
+      await settle();
+
+      final bId = await b.id;
+
+      // Send a DM that fails (unknown key → immediate 'failed').
+      final stranger = await Identity.generate(displayName: 'Stranger');
+      final strangerId = await stranger.deviceId;
+      await a.chat.sendDm(strangerId, 'will fail');
+      await settle();
+
+      final strangerConvo = await a.messages.ensureDm(strangerId);
+      final failedRows = await a.messagesIn(strangerConvo.id);
+      expect(failedRows, hasLength(1));
+      expect(failedRows.single.status, 'failed');
+      expect(failedRows.single.body, 'will fail');
+
+      // Now announce B so A learns B's key. Then manually mark the message
+      // as failed-to-B (simulating the scenario where A already has the key
+      // but the initial send failed for another reason).
+      final aConvo = await a.messages.ensureDm(bId);
+      await a.messages.appendOutgoing(
+        conversationId: aConvo.id,
+        senderId: (await a.id).hex,
+        kind: 'text',
+        body: 'retry me',
+        id: 'retry-msg-001',
+      );
+      await a.messages.markStatus('retry-msg-001', 'failed');
+      final beforeRows = await a.messagesIn(aConvo.id);
+      expect(beforeRows.single.status, 'failed');
+
+      // Now resend — A knows B's key via the link+announce.
+      await a.chat.resendMessage('retry-msg-001');
+      await settle(20);
+
+      // Status should have been updated in place (same row, same id).
+      final afterRows = await a.messagesIn(aConvo.id);
+      expect(afterRows, hasLength(1));
+      expect(afterRows.single.id, 'retry-msg-001'); // same row
+      expect(afterRows.single.status, 'sent');
+
+      // B should have received it.
+      final bConvo = await b.messages.ensureDm(await a.id);
+      final bRows = await b.messagesIn(bConvo.id);
+      expect(bRows, hasLength(1));
+      expect(bRows.single.body, 'retry me');
+    });
+
+    test('resendMessage is a no-op for non-failed messages', () async {
+      final net = InMemoryNetwork();
+      final a = await ChatNode.create(net, 'A');
+      final b = await ChatNode.create(net, 'B');
+      net.link('A', 'B');
+      await settle();
+
+      final bId = await b.id;
+      await a.chat.sendDm(bId, 'normal message');
+      await settle(20);
+
+      final convo = await a.messages.ensureDm(bId);
+      final rows = await a.messagesIn(convo.id);
+      final originalStatus = rows.single.status;
+      expect(originalStatus, isNot('failed'));
+
+      // Resend should be a no-op (status is not 'failed').
+      await a.chat.resendMessage(rows.single.id);
+      await settle(10);
+
+      final afterRows = await a.messagesIn(convo.id);
+      expect(afterRows, hasLength(1));
+      // Status should not have changed (still sent or delivered).
+      expect(afterRows.single.status, originalStatus);
+    });
+
+    test('resendMessage is a no-op for nonexistent message', () async {
+      final net = InMemoryNetwork();
+      final a = await ChatNode.create(net, 'A');
+      // Should not throw.
+      await a.chat.resendMessage('does-not-exist');
+    });
+  });
 }
 
 /// Waits for [fileId]'s transfer on [svc] to reach [TransferState.complete].
