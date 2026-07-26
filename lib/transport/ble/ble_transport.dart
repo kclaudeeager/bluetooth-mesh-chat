@@ -205,6 +205,14 @@ class BleTransport implements Transport {
   // Cached negotiated ATT payload size per connected peer, either role.
   final Map<PeerId, int> _mtuByPeer = {};
 
+  // Per-peer send queue: serializes GATT writes so that concurrent callers
+  // (e.g. file-transfer chunk loop + a DM send) never overlap a write to the
+  // same characteristic.  Without this, two `await transport.send(peer, …)`
+  // calls can race inside the BLE stack — the second GATT write can collide
+  // with or starve the first, silently dropping frames and stalling a file
+  // transfer mid-chunk (F7a).
+  final Map<PeerId, Future<void>> _sendQueues = {};
+
   bool _started = false;
 
   /// The central manager's current [BluetoothLowEnergyState] (permission +
@@ -243,13 +251,29 @@ class BleTransport implements Transport {
 
   @override
   Future<void> send(PeerId peer, Uint8List frame) async {
+    // Serialize per-peer: chain onto any in-flight GATT write to the same
+    // peer so only one write/notification is ever in the BLE stack at a
+    // time.  Without this, a concurrent DM send can interleave with a
+    // file-transfer chunk write, causing the BLE stack to drop or corrupt
+    // one of them (F7a).
+    final previous = _sendQueues[peer];
+    final completer = Completer<void>();
+    _sendQueues[peer] = completer.future;
+
+    if (previous != null) {
+      try {
+        await previous;
+      } catch (_) {
+        // Previous send failed — continue with this one anyway.
+      }
+    }
+
     try {
       _logIfAnnounce(peer, frame, 'sent to');
       final peripheral = _centralPeers[peer];
       if (peripheral != null) {
         final txCharacteristic = _centralTxCharacteristics[peer];
         if (txCharacteristic == null) {
-          // Should not happen: both maps are always written together.
           throw StateError('BleTransport: no TX characteristic cached for $peer');
         }
         await _central.writeCharacteristic(
@@ -283,6 +307,8 @@ class BleTransport implements Transport {
         stackTrace: st,
       );
       rethrow;
+    } finally {
+      completer.complete();
     }
   }
 
@@ -584,6 +610,7 @@ class BleTransport implements Transport {
     _centralConnecting.clear();
     _peripheralPeers.clear();
     _mtuByPeer.clear();
+    _sendQueues.clear();
     _ownRxCharacteristic = null;
 
     await _peerEventsController.close();

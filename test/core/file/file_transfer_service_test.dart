@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:bluetooth_chat/core/crypto/crypto_box.dart';
@@ -959,6 +960,101 @@ void main() {
       expect(resent!.last & FileOfferFlags.viewOnce, isNot(0));
       final wireSha = resent.sublist(24, 56);
       expect(wireSha, equals(Uint8List(32)));
+    });
+  });
+
+  group('FileTransferService: concurrent send during transfer (F7a bug)', () {
+    test('sending a DM mid-file-transfer should NOT abort the transfer - '
+        'transfer should resume/complete', () async {
+      final net = InMemoryNetwork();
+      final a = await FileNode.create(net, 'A', chunkSize: 80, ackEveryChunks: 1000);
+      ReceivedFile? received;
+      final b = await FileNode.create(net, 'B',
+          chunkSize: 80,
+          ackEveryChunks: 1000,
+          onFileReceived: (f) => received = f);
+
+      net.link('A', 'B');
+      await settle();
+
+      final bId = await b.id;
+      final fileBytes = _bytesOf(4000, seed: 99); // -> ciphertext 4060B -> 51 chunks @80B
+
+      // Start file transfer
+      final handle = await a.fts.sendFile(
+        to: bId,
+        name: 'big_file.bin',
+        mime: 'application/octet-stream',
+        bytes: fileBytes,
+      );
+
+      // Immediately send a DM during the transfer (before waiting for completion)
+      // This should interleave with the file transfer chunks
+      await a.router.sendPacket(
+        type: PacketType.message,
+        recipient: bId,
+        payload: Uint8List.fromList(utf8.encode('concurrent message')),
+        flags: PacketFlags.encrypted,
+      );
+
+      // Wait for transfer to complete
+      final bDone = await waitForTerminal(b.fts, handle.fileId);
+      final aDone = await waitForTerminal(a.fts, handle.fileId);
+
+      // BUG: transfer should complete, not fail/get stuck
+      // Current buggy behavior: transfer gets stuck or fails
+      expect(bDone.state, TransferState.complete,
+          reason: 'Receiver should complete transfer despite concurrent DM');
+      expect(aDone.state, TransferState.complete,
+          reason: 'Sender should complete transfer despite concurrent DM');
+      expect(received, isNotNull);
+      expect(received!.bytes, equals(fileBytes));
+    });
+
+    test('sending multiple DMs mid-file-transfer should NOT abort the transfer', () async {
+      final net = InMemoryNetwork();
+      final a = await FileNode.create(net, 'A', chunkSize: 80, ackEveryChunks: 1000);
+      ReceivedFile? received;
+      final b = await FileNode.create(net, 'B',
+          chunkSize: 80,
+          ackEveryChunks: 1000,
+          onFileReceived: (f) => received = f);
+
+      net.link('A', 'B');
+      await settle();
+
+      final bId = await b.id;
+      final fileBytes = _bytesOf(1000, seed: 100);
+
+      final handle = await a.fts.sendFile(
+        to: bId,
+        name: 'big_file.bin',
+        mime: 'application/octet-stream',
+        bytes: fileBytes,
+      );
+
+      await settle(10);
+
+      // Send multiple DMs during transfer
+      for (int i = 0; i < 3; i++) {
+        await a.router.sendPacket(
+          type: PacketType.message,
+          recipient: bId,
+          payload: Uint8List.fromList(utf8.encode('concurrent message $i')),
+          flags: PacketFlags.encrypted,
+        );
+        await settle(2);
+      }
+
+      final bDone = await waitForTerminal(b.fts, handle.fileId);
+      final aDone = await waitForTerminal(a.fts, handle.fileId);
+
+      expect(bDone.state, TransferState.complete,
+          reason: 'Receiver should complete transfer despite multiple concurrent DMs');
+      expect(aDone.state, TransferState.complete,
+          reason: 'Sender should complete transfer despite multiple concurrent DMs');
+      expect(received, isNotNull);
+      expect(received!.bytes, equals(fileBytes));
     });
   });
 }
