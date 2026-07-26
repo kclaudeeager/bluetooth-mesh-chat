@@ -30,6 +30,13 @@ class MeshRouter {
   final LinkFramer _framer = LinkFramer();
   late final Reassembler _reassembler;
 
+  /// Optional gate for the inbound file-transfer rate-limit exemption (F7a):
+  /// returns whether we have an active transfer with the given sender. When
+  /// null (e.g. in tests, or before `FileTransferService` is wired), the
+  /// exemption falls back to "any known contact". Set by the composition root
+  /// (see `providers.dart`) to `FileTransferService.hasActiveTransferWith`.
+  bool Function(DeviceId sender)? hasActiveFileTransfer;
+
   final Map<PeerId, DeviceId> _directPeers = {};
   final Map<PeerId, TokenBucket> _buckets = {};
   final _delivered = StreamController<Packet>.broadcast();
@@ -247,21 +254,24 @@ class MeshRouter {
     if (p.senderId == _selfId) return; // own echo
 
     // Per-peer inbound rate limit (spec §7 abuse resistance). Exempt
-    // file-transfer packets addressed to me from a KNOWN contact: an accepted
-    // transfer legitimately bursts many chunks past the per-peer burst budget,
-    // and dropping even one chunk stalls the whole transfer (there is no
-    // in-session re-request without a reconnect/ACK nudge). This is exactly
-    // the F7a bug — a concurrent DM stole a token and knocked a chunk out of
-    // an in-flight transfer, so "sending a message stops the media." DoS stays
-    // bounded: the exemption requires the packet to be addressed to me AND the
-    // sender to already be a known contact (cheap map lookup); the Ed25519
-    // signature is still verified below before anything is delivered; and
-    // transfer size/concurrency + reassembly caps bound memory. Unknown
-    // senders and relayed traffic get no exemption.
+    // file-transfer packets addressed to me from a peer I am actively
+    // transferring with: an accepted transfer legitimately bursts many chunks
+    // past the per-peer burst budget, and dropping even one chunk stalls the
+    // whole transfer (there is no in-session re-request without a reconnect/
+    // ACK nudge). This is exactly the F7a bug — a concurrent DM stole a token
+    // and knocked a chunk out of an in-flight transfer, so "sending a message
+    // stops the media." DoS stays bounded: the exemption requires the packet
+    // be addressed to me, the sender be a known contact, AND (when the gate is
+    // wired) that we actually have an active transfer with them — so a stranger
+    // who merely knows a contact's DeviceId cannot use file-typed packets to
+    // force signature verifies. The Ed25519 signature is still verified below
+    // before anything is delivered; transfer size/concurrency + reassembly caps
+    // bound memory. Unknown senders and relayed traffic get no exemption.
     final forMe = p.recipientId == _selfId;
     final exemptFromRateLimit = forMe &&
         _isFileTransferType(p.type) &&
-        _contacts.ed25519For(p.senderId) != null;
+        _contacts.ed25519For(p.senderId) != null &&
+        (hasActiveFileTransfer == null || hasActiveFileTransfer!(p.senderId));
     if (!exemptFromRateLimit) {
       final bucket = _buckets.putIfAbsent(
           f.from, () => TokenBucket(clock: _clock));

@@ -344,6 +344,47 @@ void main() {
   });
 
   test(
+      'the file-transfer exemption is gated on an ACTIVE transfer: with the '
+      'hasActiveFileTransfer gate returning false, a file chunk from a known '
+      'contact is rate-limited like any other packet (F7a hardening)',
+      () async {
+    final frozen = DateTime.now();
+    final net = InMemoryNetwork();
+    final a = await Node.create(net, 'A', clock: () => frozen);
+    final b = await Node.create(net, 'B', clock: () => frozen);
+    net.link('A', 'B');
+    await settle();
+
+    // No active transfer with anyone → no exemption, even for file packets.
+    b.router.hasActiveFileTransfer = (_) => false;
+
+    final bId = await b.identity.deviceId;
+
+    // Drain B's inbound bucket for A.
+    for (var i = 0; i < 60; i++) {
+      await a.router.sendPacket(
+        type: PacketType.message,
+        recipient: bId,
+        payload: Uint8List.fromList([i & 0xff]),
+      );
+    }
+    await settle();
+
+    final beforeChunk = b.delivered.length;
+
+    // A file chunk is now dropped too — the exemption requires an active
+    // transfer, which the gate denies.
+    await a.router.sendPacket(
+      type: PacketType.fileChunk,
+      recipient: bId,
+      payload: Uint8List.fromList([0xCC]),
+    );
+    await settle();
+    expect(b.delivered.length, beforeChunk,
+        reason: 'without an active transfer, file chunks are rate-limited');
+  });
+
+  test(
       'a packet fragmenting into more frames than the rate-limit burst still '
       'delivers (rate-limit is per reassembled packet, not per fragment)',
       () async {

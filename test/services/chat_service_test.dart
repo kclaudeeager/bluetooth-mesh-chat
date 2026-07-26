@@ -1111,5 +1111,9 @@ Future<TransferProgress> _waitForFileComplete(
       .firstWhere((p) =>
           FileRepository.hexOf(p.fileId) == FileRepository.hexOf(fileId) &&
           p.state == TransferState.complete)
-      .timeout(const Duration(seconds: 5));
+      // Generous hang-detector, NOT a pace knob: a correct transfer resolves
+      // the instant it completes, so this never actually waits this long. Keep
+      // it well above the slowest CI machine's real transfer time so it can't
+      // flake on speed (see the F7a post-mortem). Don't tighten.
+      .timeout(const Duration(seconds: 15));
 }

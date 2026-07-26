@@ -125,6 +125,11 @@ Future<TransferProgress> waitForTerminal(
   return svc.events
       .firstWhere(
           (p) => _sameBytes(p.fileId, fileId) && _isTerminalState(p.state))
+      // Generous hang-detector, NOT a pace knob: a correct transfer resolves
+      // the instant it hits terminal, so this never actually waits this long.
+      // Keep it well above the slowest CI machine's real transfer time so it
+      // can't flake on speed (see the F7a post-mortem — the original 5s tripped
+      // on a contended runner). Don't tighten.
       .timeout(const Duration(seconds: 15));
 }
 
