@@ -238,10 +238,6 @@ class MeshRouter {
     }
     if (full == null) return;
 
-    final bucket = _buckets.putIfAbsent(
-        f.from, () => TokenBucket(clock: _clock));
-    if (!bucket.allow()) return; // drop the whole reassembled packet
-
     Packet p;
     try {
       p = _codec.decode(full);
@@ -249,6 +245,28 @@ class MeshRouter {
       return;
     }
     if (p.senderId == _selfId) return; // own echo
+
+    // Per-peer inbound rate limit (spec §7 abuse resistance). Exempt
+    // file-transfer packets addressed to me from a KNOWN contact: an accepted
+    // transfer legitimately bursts many chunks past the per-peer burst budget,
+    // and dropping even one chunk stalls the whole transfer (there is no
+    // in-session re-request without a reconnect/ACK nudge). This is exactly
+    // the F7a bug — a concurrent DM stole a token and knocked a chunk out of
+    // an in-flight transfer, so "sending a message stops the media." DoS stays
+    // bounded: the exemption requires the packet to be addressed to me AND the
+    // sender to already be a known contact (cheap map lookup); the Ed25519
+    // signature is still verified below before anything is delivered; and
+    // transfer size/concurrency + reassembly caps bound memory. Unknown
+    // senders and relayed traffic get no exemption.
+    final forMe = p.recipientId == _selfId;
+    final exemptFromRateLimit = forMe &&
+        _isFileTransferType(p.type) &&
+        _contacts.ed25519For(p.senderId) != null;
+    if (!exemptFromRateLimit) {
+      final bucket = _buckets.putIfAbsent(
+          f.from, () => TokenBucket(clock: _clock));
+      if (!bucket.allow()) return; // drop the whole reassembled packet
+    }
     if (_dedup.checkAndAdd(p.messageId)) return; // duplicate
     if (!_timestampSane(p)) return;
 
@@ -263,7 +281,6 @@ class MeshRouter {
         senderKey != null && await _builder.verifyPacket(p, senderKey);
     if (senderKey != null && !verified) return; // known sender, bad sig
 
-    final forMe = p.recipientId == _selfId;
     if (verified && (forMe || p.isBroadcast)) {
       _delivered.add(p);
     }
@@ -272,6 +289,17 @@ class MeshRouter {
       _maybeStore(p);
     }
   }
+
+  /// The file-transfer packet types (offer/accept/chunk/ack/complete/cancel).
+  /// These are exempt from the inbound per-peer rate limit when addressed to
+  /// us by a known contact — see `_onFrame`'s exemption rationale (F7a).
+  static bool _isFileTransferType(PacketType t) =>
+      t == PacketType.fileOffer ||
+      t == PacketType.fileAccept ||
+      t == PacketType.fileChunk ||
+      t == PacketType.fileAck ||
+      t == PacketType.fileComplete ||
+      t == PacketType.fileCancel;
 
   Future<bool> _handleAnnounce(Packet p, PeerId from) async {
     final AnnouncePayload payload;
