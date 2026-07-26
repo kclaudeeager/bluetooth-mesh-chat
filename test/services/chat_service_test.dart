@@ -694,6 +694,45 @@ void main() {
       expect(onDisk, equals(bytes));
     });
 
+    test('persists a (trimmed) caption on the outgoing file message when one '
+        'is provided; an empty/whitespace caption normalizes to null (F8)',
+        () async {
+      final net = InMemoryNetwork();
+      final a = await ChatNode.create(net, 'A');
+      final b = await ChatNode.create(net, 'B');
+      net.link('A', 'B');
+      await settle();
+
+      final bId = await b.id;
+
+      await a.chat.sendFileDm(
+        to: bId,
+        name: 'photo.jpg',
+        mime: 'image/jpeg',
+        bytes: Uint8List.fromList(List.generate(100, (i) => i % 256)),
+        caption: '  hello world  ',
+      );
+      await settle(30);
+
+      final convo = await a.messages.ensureDm(bId);
+      var rows = await a.messagesIn(convo.id);
+      expect(rows, hasLength(1));
+      expect(rows.single.caption, 'hello world'); // stored trimmed
+
+      // A blank caption is not stored.
+      await a.chat.sendFileDm(
+        to: bId,
+        name: 'photo2.jpg',
+        mime: 'image/jpeg',
+        bytes: Uint8List.fromList(const [1, 2, 3]),
+        caption: '   ',
+      );
+      await settle(30);
+      rows = await a.messagesIn(convo.id);
+      final blank = rows.firstWhere((m) => m.body == 'photo2.jpg');
+      expect(blank.caption, isNull);
+    });
+
     test('sendFileDm to a contact whose X25519 key is unknown still creates '
         'the message row, with the transfer marked failed', () async {
       final net = InMemoryNetwork();

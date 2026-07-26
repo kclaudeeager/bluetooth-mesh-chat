@@ -90,6 +90,11 @@ class Messages extends Table {
   /// then.
   IntColumn get deliveredAt => integer().nullable()();
 
+  /// Optional sender-authored caption for a `kind:'file'` message (F8). Kept
+  /// separate from [body] (which holds the filename for file messages) so the
+  /// filename and the caption never collide. Null = no caption.
+  TextColumn get caption => text().nullable()();
+
   @override
   Set<Column> get primaryKey => {id};
 }

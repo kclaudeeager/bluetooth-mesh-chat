@@ -293,6 +293,7 @@ class ChatService {
       bytes: bytes,
       durationMs: row.durationMs,
       viewOnce: false, // always false: we're re-sending from a copy
+      caption: msg.caption, // F8: preserve the original caption on retry
     );
   }
 
@@ -383,6 +384,7 @@ class ChatService {
     required Uint8List bytes,
     int? durationMs,
     bool viewOnce = false,
+    String? caption,
   }) async {
     final selfId = await _self();
     final convo = await messages.ensureDm(to);
@@ -429,6 +431,9 @@ class ChatService {
     }
 
     final fileId = FileRepository.hexOf(fileIdBytes);
+    // F8: normalize an empty/whitespace caption to null so bubbles can treat
+    // "no caption" uniformly.
+    final trimmedCaption = caption?.trim();
     await messages.appendOutgoing(
       conversationId: convo.id,
       senderId: selfId.hex,
@@ -436,6 +441,9 @@ class ChatService {
       body: name,
       fileId: fileId,
       id: fileId,
+      caption: (trimmedCaption == null || trimmedCaption.isEmpty)
+          ? null
+          : trimmedCaption,
     );
 
     if (viewOnce) {

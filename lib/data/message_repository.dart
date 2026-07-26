@@ -110,6 +110,7 @@ class MessageRepository {
     String? body,
     String? fileId,
     String? id,
+    String? caption,
   }) async {
     final resolvedId = id ?? _newMessageId();
     final createdAt = _clock();
@@ -123,6 +124,7 @@ class MessageRepository {
             fileId: Value(fileId),
             status: 'sending',
             createdAt: createdAt,
+            caption: Value(caption),
           ),
         );
     return (_db.select(_db.messages)..where((t) => t.id.equals(resolvedId)))
@@ -154,6 +156,7 @@ class MessageRepository {
     String? body,
     String? fileId,
     required int createdAt,
+    String? caption,
   }) {
     final localNow = _clock();
     final storedCreatedAt = createdAt < localNow ? createdAt : localNow;
@@ -167,6 +170,7 @@ class MessageRepository {
             fileId: Value(fileId),
             status: 'received',
             createdAt: storedCreatedAt,
+            caption: Value(caption),
           ),
           mode: InsertMode.insertOrIgnore,
         );

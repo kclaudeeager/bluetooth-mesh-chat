@@ -71,7 +71,7 @@ void main() {
   const messageId = 'msg-vo-1';
   const fileId = 'feedface';
 
-  Message message() => Message(
+  Message message({String? caption}) => Message(
         id: messageId,
         conversationId: 'dm:peer',
         senderId: 'sender-hex',
@@ -80,6 +80,7 @@ void main() {
         fileId: fileId,
         status: 'sent',
         createdAt: 1000,
+        caption: caption,
       );
 
   FileRow row({
@@ -108,6 +109,7 @@ void main() {
     required FileRow row,
     bool isMine = false,
     List<Override> overrides = const [],
+    String? caption,
   }) async {
     await tester.pumpWidget(
       ProviderScope(
@@ -115,7 +117,7 @@ void main() {
         child: MaterialApp(
           home: Scaffold(
             body: ViewOnceBubble(
-              message: message(),
+              message: message(caption: caption),
               isMine: isMine,
               row: row,
             ),
@@ -125,6 +127,17 @@ void main() {
     );
     await tester.pump();
   }
+
+  testWidgets('renders the message caption under the view-once stub (F8)',
+      (tester) async {
+    await pump(
+      tester,
+      row: row(localPath: '/tmp/photo.png'),
+      isMine: false,
+      caption: 'guess where this is',
+    );
+    expect(find.text('guess where this is'), findsOneWidget);
+  });
 
   testWidgets('viewedAt set renders the inert "Viewed" stub', (tester) async {
     await pump(tester, row: row(viewedAt: 5000));

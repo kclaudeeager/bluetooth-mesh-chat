@@ -10,6 +10,7 @@ import '../../app/providers.dart';
 import '../../data/app_database.dart' hide Contact;
 import '../../data/file_storage.dart';
 import '../media/media_viewer_screen.dart';
+import 'media_caption.dart';
 
 /// Renders one `kind:'file'` chat message -- the file-attachment
 /// counterpart of `MessageBubble` (which renders `kind:'text'`). Watches
@@ -93,25 +94,38 @@ class FileCard extends ConsumerWidget {
                 color: bubbleColor,
                 borderRadius: BorderRadius.circular(16),
               ),
-              child: rowAsync.when(
-                loading: () => _placeholder(textColor),
-                error: (_, _) => _placeholder(textColor),
-                data: (row) {
-                  if (row == null) return _placeholder(textColor);
-                  switch (row.state) {
-                    case 'offering':
-                    case 'accepted':
-                    case 'transferring':
-                      return _transferring(context, ref, row, textColor);
-                    case 'complete':
-                      return _complete(context, row, textColor, colorScheme, fs);
-                    case 'failed':
-                    case 'cancelled':
-                      return _failed(row, textColor, colorScheme);
-                    default:
-                      return _placeholder(textColor);
-                  }
-                },
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  rowAsync.when(
+                    loading: () => _placeholder(textColor),
+                    error: (_, _) => _placeholder(textColor),
+                    data: (row) {
+                      if (row == null) return _placeholder(textColor);
+                      switch (row.state) {
+                        case 'offering':
+                        case 'accepted':
+                        case 'transferring':
+                          return _transferring(context, ref, row, textColor);
+                        case 'complete':
+                          return _complete(
+                              context, row, textColor, colorScheme, fs);
+                        case 'failed':
+                        case 'cancelled':
+                          return _failed(row, textColor, colorScheme);
+                        default:
+                          return _placeholder(textColor);
+                      }
+                    },
+                  ),
+                  // F8: optional caption under the file/media content.
+                  MediaCaption(
+                    message.caption,
+                    key: Key('caption-${message.id}'),
+                    color: textColor,
+                  ),
+                ],
               ),
             ),
           ),

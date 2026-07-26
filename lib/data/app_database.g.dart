@@ -865,6 +865,17 @@ class $MessagesTable extends Messages with TableInfo<$MessagesTable, Message> {
     type: DriftSqlType.int,
     requiredDuringInsert: false,
   );
+  static const VerificationMeta _captionMeta = const VerificationMeta(
+    'caption',
+  );
+  @override
+  late final GeneratedColumn<String> caption = GeneratedColumn<String>(
+    'caption',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
   @override
   List<GeneratedColumn> get $columns => [
     id,
@@ -876,6 +887,7 @@ class $MessagesTable extends Messages with TableInfo<$MessagesTable, Message> {
     status,
     createdAt,
     deliveredAt,
+    caption,
   ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -958,6 +970,12 @@ class $MessagesTable extends Messages with TableInfo<$MessagesTable, Message> {
         ),
       );
     }
+    if (data.containsKey('caption')) {
+      context.handle(
+        _captionMeta,
+        caption.isAcceptableOrUnknown(data['caption']!, _captionMeta),
+      );
+    }
     return context;
   }
 
@@ -1003,6 +1021,10 @@ class $MessagesTable extends Messages with TableInfo<$MessagesTable, Message> {
         DriftSqlType.int,
         data['${effectivePrefix}delivered_at'],
       ),
+      caption: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}caption'],
+      ),
     );
   }
 
@@ -1040,6 +1062,11 @@ class Message extends DataClass implements Insertable<Message> {
   /// Unix-epoch millis when a delivery receipt was received; null until
   /// then.
   final int? deliveredAt;
+
+  /// Optional sender-authored caption for a `kind:'file'` message (F8). Kept
+  /// separate from [body] (which holds the filename for file messages) so the
+  /// filename and the caption never collide. Null = no caption.
+  final String? caption;
   const Message({
     required this.id,
     required this.conversationId,
@@ -1050,6 +1077,7 @@ class Message extends DataClass implements Insertable<Message> {
     required this.status,
     required this.createdAt,
     this.deliveredAt,
+    this.caption,
   });
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -1069,6 +1097,9 @@ class Message extends DataClass implements Insertable<Message> {
     if (!nullToAbsent || deliveredAt != null) {
       map['delivered_at'] = Variable<int>(deliveredAt);
     }
+    if (!nullToAbsent || caption != null) {
+      map['caption'] = Variable<String>(caption);
+    }
     return map;
   }
 
@@ -1087,6 +1118,9 @@ class Message extends DataClass implements Insertable<Message> {
       deliveredAt: deliveredAt == null && nullToAbsent
           ? const Value.absent()
           : Value(deliveredAt),
+      caption: caption == null && nullToAbsent
+          ? const Value.absent()
+          : Value(caption),
     );
   }
 
@@ -1105,6 +1139,7 @@ class Message extends DataClass implements Insertable<Message> {
       status: serializer.fromJson<String>(json['status']),
       createdAt: serializer.fromJson<int>(json['createdAt']),
       deliveredAt: serializer.fromJson<int?>(json['deliveredAt']),
+      caption: serializer.fromJson<String?>(json['caption']),
     );
   }
   @override
@@ -1120,6 +1155,7 @@ class Message extends DataClass implements Insertable<Message> {
       'status': serializer.toJson<String>(status),
       'createdAt': serializer.toJson<int>(createdAt),
       'deliveredAt': serializer.toJson<int?>(deliveredAt),
+      'caption': serializer.toJson<String?>(caption),
     };
   }
 
@@ -1133,6 +1169,7 @@ class Message extends DataClass implements Insertable<Message> {
     String? status,
     int? createdAt,
     Value<int?> deliveredAt = const Value.absent(),
+    Value<String?> caption = const Value.absent(),
   }) => Message(
     id: id ?? this.id,
     conversationId: conversationId ?? this.conversationId,
@@ -1143,6 +1180,7 @@ class Message extends DataClass implements Insertable<Message> {
     status: status ?? this.status,
     createdAt: createdAt ?? this.createdAt,
     deliveredAt: deliveredAt.present ? deliveredAt.value : this.deliveredAt,
+    caption: caption.present ? caption.value : this.caption,
   );
   Message copyWithCompanion(MessagesCompanion data) {
     return Message(
@@ -1159,6 +1197,7 @@ class Message extends DataClass implements Insertable<Message> {
       deliveredAt: data.deliveredAt.present
           ? data.deliveredAt.value
           : this.deliveredAt,
+      caption: data.caption.present ? data.caption.value : this.caption,
     );
   }
 
@@ -1173,7 +1212,8 @@ class Message extends DataClass implements Insertable<Message> {
           ..write('fileId: $fileId, ')
           ..write('status: $status, ')
           ..write('createdAt: $createdAt, ')
-          ..write('deliveredAt: $deliveredAt')
+          ..write('deliveredAt: $deliveredAt, ')
+          ..write('caption: $caption')
           ..write(')'))
         .toString();
   }
@@ -1189,6 +1229,7 @@ class Message extends DataClass implements Insertable<Message> {
     status,
     createdAt,
     deliveredAt,
+    caption,
   );
   @override
   bool operator ==(Object other) =>
@@ -1202,7 +1243,8 @@ class Message extends DataClass implements Insertable<Message> {
           other.fileId == this.fileId &&
           other.status == this.status &&
           other.createdAt == this.createdAt &&
-          other.deliveredAt == this.deliveredAt);
+          other.deliveredAt == this.deliveredAt &&
+          other.caption == this.caption);
 }
 
 class MessagesCompanion extends UpdateCompanion<Message> {
@@ -1215,6 +1257,7 @@ class MessagesCompanion extends UpdateCompanion<Message> {
   final Value<String> status;
   final Value<int> createdAt;
   final Value<int?> deliveredAt;
+  final Value<String?> caption;
   final Value<int> rowid;
   const MessagesCompanion({
     this.id = const Value.absent(),
@@ -1226,6 +1269,7 @@ class MessagesCompanion extends UpdateCompanion<Message> {
     this.status = const Value.absent(),
     this.createdAt = const Value.absent(),
     this.deliveredAt = const Value.absent(),
+    this.caption = const Value.absent(),
     this.rowid = const Value.absent(),
   });
   MessagesCompanion.insert({
@@ -1238,6 +1282,7 @@ class MessagesCompanion extends UpdateCompanion<Message> {
     required String status,
     required int createdAt,
     this.deliveredAt = const Value.absent(),
+    this.caption = const Value.absent(),
     this.rowid = const Value.absent(),
   }) : id = Value(id),
        conversationId = Value(conversationId),
@@ -1255,6 +1300,7 @@ class MessagesCompanion extends UpdateCompanion<Message> {
     Expression<String>? status,
     Expression<int>? createdAt,
     Expression<int>? deliveredAt,
+    Expression<String>? caption,
     Expression<int>? rowid,
   }) {
     return RawValuesInsertable({
@@ -1267,6 +1313,7 @@ class MessagesCompanion extends UpdateCompanion<Message> {
       if (status != null) 'status': status,
       if (createdAt != null) 'created_at': createdAt,
       if (deliveredAt != null) 'delivered_at': deliveredAt,
+      if (caption != null) 'caption': caption,
       if (rowid != null) 'rowid': rowid,
     });
   }
@@ -1281,6 +1328,7 @@ class MessagesCompanion extends UpdateCompanion<Message> {
     Value<String>? status,
     Value<int>? createdAt,
     Value<int?>? deliveredAt,
+    Value<String?>? caption,
     Value<int>? rowid,
   }) {
     return MessagesCompanion(
@@ -1293,6 +1341,7 @@ class MessagesCompanion extends UpdateCompanion<Message> {
       status: status ?? this.status,
       createdAt: createdAt ?? this.createdAt,
       deliveredAt: deliveredAt ?? this.deliveredAt,
+      caption: caption ?? this.caption,
       rowid: rowid ?? this.rowid,
     );
   }
@@ -1327,6 +1376,9 @@ class MessagesCompanion extends UpdateCompanion<Message> {
     if (deliveredAt.present) {
       map['delivered_at'] = Variable<int>(deliveredAt.value);
     }
+    if (caption.present) {
+      map['caption'] = Variable<String>(caption.value);
+    }
     if (rowid.present) {
       map['rowid'] = Variable<int>(rowid.value);
     }
@@ -1345,6 +1397,7 @@ class MessagesCompanion extends UpdateCompanion<Message> {
           ..write('status: $status, ')
           ..write('createdAt: $createdAt, ')
           ..write('deliveredAt: $deliveredAt, ')
+          ..write('caption: $caption, ')
           ..write('rowid: $rowid')
           ..write(')'))
         .toString();
@@ -3131,6 +3184,7 @@ typedef $$MessagesTableCreateCompanionBuilder =
       required String status,
       required int createdAt,
       Value<int?> deliveredAt,
+      Value<String?> caption,
       Value<int> rowid,
     });
 typedef $$MessagesTableUpdateCompanionBuilder =
@@ -3144,6 +3198,7 @@ typedef $$MessagesTableUpdateCompanionBuilder =
       Value<String> status,
       Value<int> createdAt,
       Value<int?> deliveredAt,
+      Value<String?> caption,
       Value<int> rowid,
     });
 
@@ -3198,6 +3253,11 @@ class $$MessagesTableFilterComposer
 
   ColumnFilters<int> get deliveredAt => $composableBuilder(
     column: $table.deliveredAt,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get caption => $composableBuilder(
+    column: $table.caption,
     builder: (column) => ColumnFilters(column),
   );
 }
@@ -3255,6 +3315,11 @@ class $$MessagesTableOrderingComposer
     column: $table.deliveredAt,
     builder: (column) => ColumnOrderings(column),
   );
+
+  ColumnOrderings<String> get caption => $composableBuilder(
+    column: $table.caption,
+    builder: (column) => ColumnOrderings(column),
+  );
 }
 
 class $$MessagesTableAnnotationComposer
@@ -3296,6 +3361,9 @@ class $$MessagesTableAnnotationComposer
     column: $table.deliveredAt,
     builder: (column) => column,
   );
+
+  GeneratedColumn<String> get caption =>
+      $composableBuilder(column: $table.caption, builder: (column) => column);
 }
 
 class $$MessagesTableTableManager
@@ -3335,6 +3403,7 @@ class $$MessagesTableTableManager
                 Value<String> status = const Value.absent(),
                 Value<int> createdAt = const Value.absent(),
                 Value<int?> deliveredAt = const Value.absent(),
+                Value<String?> caption = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => MessagesCompanion(
                 id: id,
@@ -3346,6 +3415,7 @@ class $$MessagesTableTableManager
                 status: status,
                 createdAt: createdAt,
                 deliveredAt: deliveredAt,
+                caption: caption,
                 rowid: rowid,
               ),
           createCompanionCallback:
@@ -3359,6 +3429,7 @@ class $$MessagesTableTableManager
                 required String status,
                 required int createdAt,
                 Value<int?> deliveredAt = const Value.absent(),
+                Value<String?> caption = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => MessagesCompanion.insert(
                 id: id,
@@ -3370,6 +3441,7 @@ class $$MessagesTableTableManager
                 status: status,
                 createdAt: createdAt,
                 deliveredAt: deliveredAt,
+                caption: caption,
                 rowid: rowid,
               ),
           withReferenceMapper: (p0) => p0

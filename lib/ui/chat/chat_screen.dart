@@ -14,6 +14,7 @@ import '../../services/voice_recorder.dart';
 import '../media/media_viewer_screen.dart' show ViewerKind, viewerKindFor;
 import 'file_card.dart';
 import 'message_bubble.dart';
+import 'pre_send_media_sheet.dart';
 import 'view_once_bubble.dart';
 import 'voice_message_bubble.dart';
 
@@ -100,16 +101,26 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       final bytes = await picked.readAsBytes();
       final mime = mimeTypeForFileName(picked.name);
 
+      // F8: pre-send sheet — per-send view-once toggle + optional caption.
+      if (!mounted) return;
+      final options = await PreSendMediaSheet.show(
+        context,
+        bytes: bytes,
+        name: picked.name,
+        mime: mime,
+        canViewOnce: attachmentCanViewOnce(mime),
+        defaultViewOnce: ref.read(viewOnceDefaultProvider),
+      );
+      if (options == null) return; // discarded
+
       final chatService = await ref.read(chatServiceProvider.future);
       await chatService.sendFileDm(
         to: peerId,
         name: picked.name,
         mime: mime,
         bytes: bytes,
-        viewOnce: viewOnceForAttachMime(
-          mime,
-          preferViewOnce: ref.read(viewOnceDefaultProvider),
-        ),
+        viewOnce: options.viewOnce,
+        caption: options.caption,
       );
     } catch (_) {
       // Mirrors _send's posture: a failure this early (before any message
@@ -150,14 +161,28 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       );
       if (shot == null) return;
       final bytes = await shot.readAsBytes();
+      final photoName = 'photo-${DateTime.now().millisecondsSinceEpoch}.jpg';
+
+      // F8: pre-send sheet — per-send view-once toggle + optional caption.
+      if (!mounted) return;
+      final options = await PreSendMediaSheet.show(
+        context,
+        bytes: bytes,
+        name: photoName,
+        mime: 'image/jpeg',
+        canViewOnce: attachmentCanViewOnce('image/jpeg'),
+        defaultViewOnce: ref.read(viewOnceDefaultProvider),
+      );
+      if (options == null) return; // discarded
 
       final chatService = await ref.read(chatServiceProvider.future);
       await chatService.sendFileDm(
         to: peerId,
-        name: 'photo-${DateTime.now().millisecondsSinceEpoch}.jpg',
+        name: photoName,
         mime: 'image/jpeg',
         bytes: bytes,
-        viewOnce: ref.read(viewOnceDefaultProvider),
+        viewOnce: options.viewOnce,
+        caption: options.caption,
       );
     } catch (_) {
       // Mirrors _attach's posture: a failure this early (before any message
@@ -594,6 +619,20 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
     final pending = _pendingVoice;
     if (peerId == null || pending == null) return;
 
+    const voiceMime = 'audio/mp4';
+    // F8: reuse the pre-send sheet for the per-send view-once toggle + caption,
+    // consistent with the file/photo flow. Discarding the sheet keeps the voice
+    // preview so the user can re-decide or discard it explicitly.
+    final options = await PreSendMediaSheet.show(
+      context,
+      bytes: pending.bytes,
+      name: 'Voice message',
+      mime: voiceMime,
+      canViewOnce: attachmentCanViewOnce(voiceMime),
+      defaultViewOnce: ref.read(viewOnceDefaultProvider),
+    );
+    if (options == null || !mounted) return;
+
     final recorder = ref.read(voiceRecorderProvider);
     setState(() => _pendingVoice = null);
     try {
@@ -601,10 +640,11 @@ class _ChatInputRowState extends ConsumerState<_ChatInputRow> {
       await chatService.sendFileDm(
         to: peerId,
         name: 'voice-${DateTime.now().millisecondsSinceEpoch}.m4a',
-        mime: 'audio/mp4',
+        mime: voiceMime,
         bytes: pending.bytes,
         durationMs: _pendingDuration.inMilliseconds,
-        viewOnce: ref.read(viewOnceDefaultProvider),
+        viewOnce: options.viewOnce,
+        caption: options.caption,
       );
     } catch (_) {
       // Mirrors _ChatScreenState._attach's posture: a failure dispatching
@@ -858,9 +898,16 @@ class _ChatErrorState extends StatelessWidget {
 /// is never auto-view-once even when [preferViewOnce] is on.
 bool viewOnceForAttachMime(String mime, {required bool preferViewOnce}) {
   if (!preferViewOnce) return false;
-  return viewerKindFor(mime) != ViewerKind.unsupported ||
-      mime.startsWith('audio/');
+  return attachmentCanViewOnce(mime);
 }
+
+/// Whether [mime] can be sent view-once at all — i.e. the app has a
+/// burn-on-view surface for it ([ViewOnceBubble] only renders in place of a
+/// viewable/playable media card). Images/video/pdf (`viewerKindFor != .
+/// unsupported`) and audio qualify; plain documents never do. Used by the F8
+/// pre-send sheet to decide whether to even offer the toggle.
+bool attachmentCanViewOnce(String mime) =>
+    viewerKindFor(mime) != ViewerKind.unsupported || mime.startsWith('audio/');
 
 /// Best-effort MIME type from [fileName]'s extension (case-insensitive),
 /// covering the common types a user is likely to attach; falls back to

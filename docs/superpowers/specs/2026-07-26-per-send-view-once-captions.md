@@ -1,7 +1,12 @@
 # F8 — Per-Send View-Once Toggle + Captions — Design
 
 **Date:** 2026-07-26
-**Status:** DRAFT — awaiting user approval before planning/implementation
+**Status:** IMPLEMENTED (per-send view-once toggle + captions). Note: captions
+are currently stored/rendered **sender-side only** — they are not transmitted
+over the wire (the fileOffer codec was intentionally left unchanged, per the
+"out of scope: captions on received media" line below), so the recipient does
+not yet see them. Extending the offer to carry the caption is a follow-up.
+Voice notes reuse the same `PreSendMediaSheet` rather than inline controls.
 
 ## Problem
 
