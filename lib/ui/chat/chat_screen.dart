@@ -227,9 +227,25 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                     final message = messages[index];
                     final isMine = myId != null && message.senderId == myId.hex;
                     if (message.kind == 'file') {
-                      return _FileMessage(message: message, isMine: isMine);
+                      return _FileMessage(
+                        message: message,
+                        isMine: isMine,
+                        onRetry: () async {
+                          final chatService =
+                              await ref.read(chatServiceProvider.future);
+                          await chatService.resendMessage(message.id);
+                        },
+                      );
                     }
-                    return MessageBubble(message: message, isMine: isMine);
+                    return MessageBubble(
+                      message: message,
+                      isMine: isMine,
+                      onRetry: () async {
+                        final chatService =
+                            await ref.read(chatServiceProvider.future);
+                        await chatService.resendMessage(message.id);
+                      },
+                    );
                   },
                 );
               },
@@ -324,10 +340,15 @@ class _ChatAppBarTitle extends ConsumerWidget {
 /// thumbnail for an incomplete file anyway), so in-flight progress keeps
 /// working without [ViewOnceBubble] having to duplicate it.
 class _FileMessage extends ConsumerWidget {
-  const _FileMessage({required this.message, required this.isMine});
+  const _FileMessage({
+    required this.message,
+    required this.isMine,
+    this.onRetry,
+  });
 
   final Message message;
   final bool isMine;
+  final VoidCallback? onRetry;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -347,7 +368,7 @@ class _FileMessage extends ConsumerWidget {
     if (mime != null && mime.startsWith('audio/')) {
       return VoiceMessageBubble(message: message, isMine: isMine);
     }
-    return FileCard(message: message, isMine: isMine);
+    return FileCard(message: message, isMine: isMine, onRetry: onRetry);
   }
 }
 

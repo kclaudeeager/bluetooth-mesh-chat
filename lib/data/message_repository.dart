@@ -184,6 +184,13 @@ class MessageRepository {
         .getSingleOrNull();
   }
 
+  /// Looks up a single conversation row by its primary-key [id]. Returns
+  /// `null` if no such conversation exists.
+  Future<Conversation?> conversationById(String id) {
+    return (_db.select(_db.conversations)..where((t) => t.id.equals(id)))
+        .getSingleOrNull();
+  }
+
   /// Updates [messageId]'s status (e.g. `sending` -> `sent` -> `delivered`
   /// or `failed`). When [status] is `'delivered'`, also stamps
   /// `deliveredAt` with [_clock].

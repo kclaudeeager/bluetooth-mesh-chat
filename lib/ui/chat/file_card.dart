@@ -41,10 +41,16 @@ import '../media/media_viewer_screen.dart';
 /// transfer finishes. See the P3 Task 5 report for the deferred
 /// live-incoming-progress follow-up.
 class FileCard extends ConsumerWidget {
-  const FileCard({super.key, required this.message, required this.isMine});
+  const FileCard({
+    super.key,
+    required this.message,
+    required this.isMine,
+    this.onRetry,
+  });
 
   final Message message;
   final bool isMine;
+  final VoidCallback? onRetry;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -311,6 +317,15 @@ class FileCard extends ConsumerWidget {
             overflow: TextOverflow.ellipsis,
           ),
         ),
+        if (onRetry != null && row.state != 'cancelled') ...[
+          const SizedBox(width: 8),
+          InkWell(
+            key: Key('file-card-retry-${message.id}'),
+            onTap: onRetry,
+            customBorder: const CircleBorder(),
+            child: Icon(Icons.refresh, color: colorScheme.error, size: 20),
+          ),
+        ],
       ],
     );
   }

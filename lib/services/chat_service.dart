@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:developer' as developer;
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart' show SecretBoxAuthenticationError;
@@ -16,6 +17,7 @@ import '../core/protocol/packet.dart';
 import '../data/file_repository.dart';
 import '../data/file_storage.dart';
 import '../data/message_repository.dart';
+import '../data/app_database.dart' show Message;
 
 /// Wires Phase 1's `CryptoBox` E2E encryption into the live message flow
 /// over a `MeshRouter`: encrypted DMs with delivery receipts, and a signed
@@ -180,6 +182,101 @@ class ChatService {
       timestamp: ts,
     );
     await messages.markStatus(msg.id, 'sent');
+  }
+
+  /// Retries sending a failed outgoing message. For text messages, the
+  /// existing row is updated in place (new wire messageId for dedup,
+  /// status transitions back through `sending` → `sent` or `failed`).
+  /// For file messages, the file bytes are read from the sender's local
+  /// copy and a fresh transfer is kicked off — this creates a NEW message
+  /// row (the old failed row is left as-is). View-once files cannot be
+  /// retried (no sender copy) — this method is a no-op for them.
+  ///
+  /// No-op if [messageId] doesn't exist or its status is not `'failed'`.
+  Future<void> resendMessage(String messageId) async {
+    final msg = await messages.messageById(messageId);
+    if (msg == null || msg.status != 'failed') return;
+
+    if (msg.kind == 'text') {
+      await _resendText(msg);
+    } else if (msg.kind == 'file') {
+      await _resendFile(msg);
+    }
+  }
+
+  Future<void> _resendText(Message msg) async {
+    final selfId = await _self();
+    final convo = await messages.conversationById(msg.conversationId);
+    if (convo == null || convo.contactId == null) return;
+    final recipient = DeviceId.fromHex(convo.contactId!);
+
+    // Reset to sending while we re-encrypt + dispatch.
+    await messages.markStatus(msg.id, 'sending');
+
+    final recipientX25519 = contacts.x25519For(recipient);
+    if (recipientX25519 == null) {
+      await messages.markStatus(msg.id, 'failed');
+      return;
+    }
+
+    final mid = randomBytes(8);
+    final ts = _clock();
+    final aad = CryptoBox.aad(
+      messageId: mid,
+      senderId: selfId,
+      recipientId: recipient,
+      timestamp: ts,
+    );
+    final plaintext = Uint8List.fromList(utf8.encode(msg.body ?? ''));
+    final sealed = await crypto.encryptFor(
+      recipientX25519PublicKey: recipientX25519,
+      plaintext: plaintext,
+      aad: aad,
+    );
+    try {
+      await router.sendPacket(
+        type: PacketType.message,
+        recipient: recipient,
+        payload: sealed,
+        flags: PacketFlags.encrypted,
+        messageId: mid,
+        timestamp: ts,
+      );
+      await messages.markStatus(msg.id, 'sent');
+    } catch (_) {
+      await messages.markStatus(msg.id, 'failed');
+    }
+  }
+
+  Future<void> _resendFile(Message msg) async {
+    final fileId = msg.fileId;
+    if (fileId == null) return;
+
+    final row = await fileRepository.byId(fileId);
+    if (row == null) return;
+
+    // View-once: no sender copy on disk — cannot retry.
+    if (row.viewOnce) return;
+
+    final localPath = row.localPath;
+    if (localPath == null) return;
+
+    final file = File(fileStorage.resolve(localPath));
+    if (!file.existsSync()) return;
+
+    final bytes = file.readAsBytesSync();
+    final convo = await messages.conversationById(msg.conversationId);
+    if (convo == null || convo.contactId == null) return;
+    final recipient = DeviceId.fromHex(convo.contactId!);
+
+    await sendFileDm(
+      to: recipient,
+      name: row.name,
+      mime: row.mime,
+      bytes: bytes,
+      durationMs: row.durationMs,
+      viewOnce: false, // always false: we're re-sending from a copy
+    );
   }
 
   /// Sends [text] to the shared Nearby broadcast channel. Signed (via
