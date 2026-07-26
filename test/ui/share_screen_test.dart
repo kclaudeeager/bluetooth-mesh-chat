@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:bluetooth_chat/app/providers.dart';
 import 'package:bluetooth_chat/ui/share/share_screen.dart';
@@ -57,6 +58,19 @@ class _FakeWebShareService implements WebShareService {
   Future<void> stop() async {
     stopCallCount++;
   }
+
+  @override
+  Future<({String token, int port})> serveOneBlob({
+    required Uint8List blob,
+    Duration ttl = const Duration(seconds: 30),
+    int Function()? portPicker,
+    String Function()? tokenGen,
+  }) async {
+    return (token: 'fake-blob-token', port: 8080);
+  }
+
+  @override
+  Future<void> get blobServed => Future.value();
 
   void emit(ShareSession session) => _controller.add(session);
 
